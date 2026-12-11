@@ -1,0 +1,128 @@
+# Where each file in assets/ and vendor/ came from, one entry per file. The field names are the
+# provenance record's, so the entries carry over when the game grows.
+# - path: assets/hit.wav      # relative to this game's folder
+#   origin: ai                # ai | bought | cc0 | you | outsourced | template | plugin | licensed | code | unknown
+#   tool: "what made or fetched it: the generator, or the script for code"
+#   model: "the model ID, when a model made it or an AI wrote its code"
+#   source: {vendor: "who made or sold it", product: "its name", url: "where from"}   # a download
+#   licence: {id: CC0-1.0}    # a download: the SPDX id where one exists
+#   date: 2026-01-31
+#   ships: true               # false for a file only the build uses
+#   placeholder: true         # until it is replaced; leave the line out otherwise
+- path: vendor/three.js
+  origin: licensed
+  source: {product: three.js, version: "0.186.1", url: https://threejs.org}
+  licence: {id: MIT}
+  tool: "esbuild 0.28.2, one plain script for play from a file"
+  date: 2026-12-10
+  ships: true
+- path: assets/models/anemone.glb
+  origin: licensed
+  source: {vendor: "Poly by Google", product: "Anemone", url: "https://poly.pizza/m/1FMGb52XdD-"}
+  licence: {id: CC-BY-3.0}
+  attribution: "Anemone by Poly by Google, CC-BY 3.0, via Poly Pizza (credited on the title screen)"
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/bluetang.glb
+  origin: cc0
+  source: {vendor: "Quaternius", product: "Blue Tang", url: "https://poly.pizza/m/TQaMo8GTJl"}
+  licence: {id: CC0-1.0}
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/clownfish.glb
+  origin: cc0
+  source: {vendor: "Quaternius", product: "Clownfish", url: "https://poly.pizza/m/769fHo3eEB"}
+  licence: {id: CC0-1.0}
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/coralset.glb
+  origin: cc0
+  source: {vendor: "MiniPoly", product: "Coral Reef Set", url: "https://poly.pizza/m/74GL45Fvdh"}
+  licence: {id: CC0-1.0}
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/goblinshark.glb
+  origin: cc0
+  source: {vendor: "Quaternius", product: "Goblin Shark", url: "https://poly.pizza/m/JQrBevTzgD"}
+  licence: {id: CC0-1.0}
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/jellyfish.glb
+  origin: licensed
+  source: {vendor: "Poly by Google", product: "Jellyfish", url: "https://poly.pizza/m/5PxIqPamrag"}
+  licence: {id: CC-BY-3.0}
+  attribution: "Jellyfish by Poly by Google, CC-BY 3.0, via Poly Pizza (credited on the title screen)"
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/kelp.glb
+  origin: licensed
+  source: {vendor: "Poly by Google", product: "Kelp", url: "https://poly.pizza/m/4cFllH6Iazk"}
+  licence: {id: CC-BY-3.0}
+  attribution: "Kelp by Poly by Google, CC-BY 3.0, via Poly Pizza (credited on the title screen)"
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/lionfish.glb
+  origin: cc0
+  source: {vendor: "Quaternius", product: "Lionfish", url: "https://poly.pizza/m/czsz9Baw86"}
+  licence: {id: CC0-1.0}
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/newt.glb
+  origin: licensed
+  source: {vendor: "AroniaStudios", product: "Newt (recoloured in code as the axolotl)", url: "https://poly.pizza/m/D96K9JgD5P"}
+  licence: {id: CC-BY-3.0}
+  attribution: "Newt by AroniaStudios, CC-BY 3.0, via Poly Pizza (credited on the title screen)"
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/puffer.glb
+  origin: cc0
+  source: {vendor: "Quaternius", product: "Puffer", url: "https://poly.pizza/m/UKHtgpxTOk"}
+  licence: {id: CC0-1.0}
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/rock.glb
+  origin: licensed
+  source: {vendor: "Cheryl Fong", product: "Crystal Rock (rematerialled as stone)", url: "https://poly.pizza/m/blzFYMl93Rf"}
+  licence: {id: CC-BY-3.0}
+  attribution: "Crystal Rock by Cheryl Fong, CC-BY 3.0, via Poly Pizza (credited on the title screen)"
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/seaweed.glb
+  origin: licensed
+  source: {vendor: "Laney XR Labs", product: "Seaweed", url: "https://poly.pizza/m/461xlaa6SZW"}
+  licence: {id: CC-BY-3.0}
+  attribution: "Seaweed by Laney XR Labs, CC-BY 3.0, via Poly Pizza (credited on the title screen)"
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/shark_a.glb
+  origin: cc0
+  source: {vendor: "Quaternius", product: "Shark", url: "https://poly.pizza/m/AyHTK3zUSG"}
+  licence: {id: CC0-1.0}
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models/yellowtang.glb
+  origin: cc0
+  source: {vendor: "Quaternius", product: "Yellow Tang", url: "https://poly.pizza/m/CrDlkPLon0"}
+  licence: {id: CC0-1.0}
+  tool: "downloaded as .glb from Poly Pizza"
+  date: 2026-12-10
+  ships: false
+- path: assets/models.js
+  origin: code
+  tool: "node: the .glb files above, base64-encoded into one script so the game plays from file:// and GitHub Pages"
+  model: "claude-opus-5-5"
+  date: 2026-12-10
+  ships: true

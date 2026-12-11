@@ -1,0 +1,1550 @@
+<!doctype html>
+<!-- PROTOTYPE - NOT FOR PRODUCTION -->
+<!-- Question: Is swimming as a tiny axolotl fun for 10 minutes, and does growing bigger feel like a real payoff? -->
+<!-- Date: 2026-12-10 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Axolotl Deep</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #04202c; overflow: hidden; }
+  body { font-variant-numeric: tabular-nums; }
+  canvas { display: block; position: absolute; left: 0; top: 0; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script src="vendor/three.js"></script>
+<script src="assets/models.js"></script>
+<script src="config.js"></script>
+<script>
+'use strict';
+// Axolotl Deep: a tiny axolotl grows through four ocean trials, then fights the Goblin Shark.
+// three.js renders the ocean; the 2D canvas on top is the HUD. Every creature and the big
+// scenery are open-source glTF models (assets/provenance.yaml), embedded by assets/models.js.
+
+// ---- Built to be checked ----------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const tune = new Proxy({}, { get: (_, k) => CONFIG[k].value }); // live: tune.speed is CONFIG.speed.value
+const STEP = 1 / 60;            // simulation step in seconds; motion is per second, never per frame
+const W = 1280, H = 720;        // logical size of the HUD
+const FONT = '"Trebuchet MS", "Avenir Next", "Segoe UI", sans-serif';
+const TITLE = 'Axolotl Deep';
+const CONTROLS = ['Mouse: look around (click to capture it)', 'Arrows: swim forward, back, left, right    Shift: up    Ctrl or C: down',
+  'Space: dash    X: tail whip (once regrown)', 'R: retry trial    P: pause    M: mute'];
+const clock = window.GAME_CLOCK || { now: () => performance.now() / 1000 }; // a check may inject one
+const CHEAP = params.get('render') === 'cheap'; // a headless shot or check: 3D draws cheap; players never see it
+let seed;
+function rng() { // mulberry32; every gameplay random call reads this, never Math.random
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+function makeRand(s) { // the same generator for world layout and effects, so they never move gameplay's rng
+  return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), s | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+const fxr = makeRand(99);
+const events = []; // window.game.events: anything the game wants a run to see
+
+// ---- Screen: the 3D canvas under the HUD canvas, both 16:9 and centred -------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const T = THREE;
+const renderer = new T.WebGLRenderer({ antialias: !CHEAP, powerPreference: 'high-performance' });
+renderer.setPixelRatio(CHEAP ? 0.5 : Math.min(devicePixelRatio || 1, 1.75));
+renderer.outputColorSpace = T.SRGBColorSpace;
+renderer.toneMapping = T.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.insertBefore(renderer.domElement, canvas);
+function fit() { // fills the window at any size and pixel ratio
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  const r = s * (devicePixelRatio || 1);
+  const cw = Math.round(W * s), ch = Math.round(H * s);
+  canvas.width = Math.round(W * r); canvas.height = Math.round(H * r);
+  const left = Math.floor((innerWidth - cw) / 2) + 'px', top = Math.floor((innerHeight - ch) / 2) + 'px';
+  for (const el of [canvas, renderer.domElement]) {
+    el.style.width = cw + 'px'; el.style.height = ch + 'px'; el.style.left = left; el.style.top = top;
+  }
+  renderer.setSize(cw, ch, false);
+  ctx.setTransform(r, 0, 0, r, 0, 0);
+}
+addEventListener('resize', fit); fit();
+function text(s, x, y, size, c, align = 'center', weight = '') {
+  ctx.font = `${weight} ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.shadowColor = 'rgba(0,20,30,0.75)'; ctx.shadowBlur = 8; ctx.fillStyle = c; ctx.fillText(s, x, y);
+  ctx.shadowBlur = 0;
+}
+
+// ---- Input: keys by position (event.code), OS key repeat ignored ------------------------
+const down = new Set(), hit = new Set();
+const pressed = code => hit.has(code); // true for one step after the key goes down
+const held = code => down.has(code);
+addEventListener('keydown', e => {
+  startAudio();
+  if (!e.repeat) { down.add(e.code); hit.add(e.code); }
+  if (e.code === 'Space' || e.code.startsWith('Arrow') || e.code.startsWith('Control')) e.preventDefault();
+});
+addEventListener('keyup', e => down.delete(e.code));
+addEventListener('pointerdown', () => startAudio());
+addEventListener('blur', () => down.clear());
+let mouseDX = 0, mouseDY = 0; // look input since the last step, in pixels
+canvas.addEventListener('pointerdown', e => {
+  if (e.pointerType !== 'mouse') return;
+  if (scene === 'pause') scene = 'play';
+  if (scene !== 'play' || document.pointerLockElement || !canvas.requestPointerLock) return;
+  try { const r = canvas.requestPointerLock(); if (r && r.catch) r.catch(() => {}); } catch (_) { /* refused: dragging still looks */ }
+});
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('mousemove', e => { // captured, or dragging with a button held
+  if (scene === 'play' && (document.pointerLockElement || e.buttons)) { mouseDX += e.movementX || 0; mouseDY += e.movementY || 0; }
+});
+document.addEventListener('pointerlockchange', () => { if (!document.pointerLockElement && scene === 'play') scene = 'pause'; }); // Esc frees the mouse: pause, as Nullward does
+function releaseMouse() { if (document.pointerLockElement && document.exitPointerLock) document.exitPointerLock(); }
+
+// ---- Audio: started on first input, mute on M --------------------------------------------
+let audio = null, muted = false, noiseBuf = null;
+function startAudio() {
+  if (!audio) {
+    const ac = window.GAME_AUDIO || new (window.AudioContext || window.webkitAudioContext)(); // a check may inject one
+    const out = ac.createGain(); out.gain.value = muted ? 0 : tune.volume;
+    out.connect(ac.destination); audio = { ac, out };
+    try { startAmbience(); } catch (e) { /* an injected stand-in context may not do buffers */ }
+  }
+  if (audio.ac.state === 'suspended') audio.ac.resume();
+}
+function setMuted(m) { muted = m; if (audio) audio.out.gain.value = m ? 0 : tune.volume; }
+addEventListener('tune', () => setMuted(muted)); // the tweak panel (an add-on), when added, moved a value: the volume follows
+function tone(freq, dur, type = 'square', vol = 0.3, delay = 0) {
+  if (!audio || muted) return;
+  const t = audio.ac.currentTime + delay, o = audio.ac.createOscillator(), g = audio.ac.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(audio.out); o.start(t); o.stop(t + dur + 0.02);
+}
+function sweep(f0, f1, dur, type = 'sine', vol = 0.25, delay = 0) {
+  if (!audio || muted) return;
+  const t = audio.ac.currentTime + delay, o = audio.ac.createOscillator(), g = audio.ac.createGain();
+  o.type = type; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(audio.out); o.start(t); o.stop(t + dur + 0.02);
+}
+function getNoise() {
+  if (!noiseBuf) {
+    const ac = audio.ac; noiseBuf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+    const d = noiseBuf.getChannelData(0), r = makeRand(5);
+    for (let i = 0; i < d.length; i++) d[i] = r() * 2 - 1;
+  }
+  return noiseBuf;
+}
+function hiss(dur, f0, f1, vol = 0.25, kind = 'bandpass') {
+  if (!audio || muted || !audio.ac.createBufferSource) return;
+  const ac = audio.ac, t = ac.currentTime, src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+  src.buffer = getNoise(); src.loop = true; f.type = kind; f.Q.value = 1.1;
+  f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  src.connect(f).connect(g).connect(audio.out); src.start(t); src.stop(t + dur + 0.02);
+}
+function startAmbience() { // the ocean's low hum: filtered noise breathing slowly
+  const ac = audio.ac, src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+  const lfo = ac.createOscillator(), lg = ac.createGain();
+  src.buffer = getNoise(); src.loop = true; f.type = 'lowpass'; f.frequency.value = 320; f.Q.value = 0.6;
+  g.gain.value = 0.22 * tune.ambience; lfo.frequency.value = 0.09; lg.gain.value = 140;
+  lfo.connect(lg).connect(f.frequency); src.connect(f).connect(g).connect(audio.out); src.start(); lfo.start();
+}
+const sfx = {
+  ring: i => { tone(523 * Math.pow(2, i / 12), 0.35, 'sine', 0.22); tone(1046 * Math.pow(2, i / 12), 0.25, 'triangle', 0.08, 0.05); hiss(0.12, 2500, 700, 0.12); },
+  pop: () => hiss(0.12, 2400, 600, 0.14),
+  pearl: () => [784, 988, 1175].forEach((f, i) => tone(f, 0.3, 'sine', 0.16, i * 0.07)),
+  dash: () => { hiss(0.38, 500, 2600, 0.22); sweep(180, 420, 0.22, 'sine', 0.12); },
+  whip: shock => { hiss(0.22, 3200, 500, 0.24); if (shock) { sweep(1400, 180, 0.3, 'sawtooth', 0.12); hiss(0.3, 6000, 2000, 0.12, 'highpass'); } },
+  hit: () => { sweep(240, 70, 0.32, 'square', 0.2); hiss(0.25, 900, 150, 0.3, 'lowpass'); },
+  spot: () => { tone(880, 0.1, 'square', 0.12); tone(1175, 0.14, 'square', 0.12, 0.1); },
+  bite: () => { hiss(0.16, 1400, 300, 0.4); sweep(160, 60, 0.2, 'square', 0.2); },
+  grow: () => [523, 659, 784, 1047, 1319, 1568].forEach((f, i) => { tone(f, 0.5, 'sine', 0.18, i * 0.11); tone(f / 2, 0.6, 'triangle', 0.08, i * 0.11); }),
+  fail: () => { sweep(420, 110, 0.9, 'triangle', 0.22); },
+  roar: () => { sweep(95, 40, 1.8, 'sawtooth', 0.2); hiss(1.6, 400, 80, 0.35, 'lowpass'); },
+  thud: () => { sweep(90, 28, 0.7, 'sine', 0.5); hiss(0.5, 600, 80, 0.4, 'lowpass'); },
+  win: () => [523, 659, 784, 1047, 784, 1047, 1319].forEach((f, i) => tone(f, 0.45, 'triangle', 0.16, i * 0.15)),
+};
+
+// ---- Little helpers ----------------------------------------------------------------------
+const V3 = (x = 0, y = 0, z = 0) => new T.Vector3(x, y, z);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = (e0, e1, x) => { const t = clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
+function angDiff(a, b) { let d = (b - a) % (Math.PI * 2); if (d > Math.PI) d -= Math.PI * 2; if (d < -Math.PI) d += Math.PI * 2; return d; }
+function fwdOf(yaw, pitch = 0) { const c = Math.cos(pitch); return V3(Math.sin(yaw) * c, Math.sin(pitch), Math.cos(yaw) * c); }
+function easeOutElastic(t) { return t >= 1 ? 1 : 1 - Math.pow(2, -9 * t) * Math.cos(t * 9.5); }
+function segDist(p, a, b) { // distance from p to segment ab
+  const ab = b.clone().sub(a), t = clamp(p.clone().sub(a).dot(ab) / Math.max(ab.lengthSq(), 1e-6), 0, 1);
+  return p.distanceTo(a.clone().addScaledVector(ab, t));
+}
+function canvasTex(w, h, draw) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h; draw(c.getContext('2d'), w, h);
+  const t = new T.CanvasTexture(c); t.colorSpace = T.SRGBColorSpace; return t;
+}
+
+// ---- The ocean floor: one height function the mesh and every collision share -------------
+function hash2(x, z) { const s = Math.sin(x * 127.1 + z * 311.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, z) {
+  const xi = Math.floor(x), zi = Math.floor(z), xf = x - xi, zf = z - zi, u = xf * xf * (3 - 2 * xf), v = zf * zf * (3 - 2 * zf);
+  const a = hash2(xi, zi), b = hash2(xi + 1, zi), c = hash2(xi, zi + 1), d = hash2(xi + 1, zi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+function fbm(x, z) { let s = 0, a = 0.5, f = 1; for (let i = 0; i < 4; i++) { s += a * vnoise(x * f, z * f); f *= 2.03; a *= 0.5; } return s; }
+const WORLD = { // the map, in world units (u)
+  surface: 12, floor: -22, bound: 235,
+  spawn: [0, -15, 42],
+  trench: [62, 98], trenchR: 48, trenchDepth: 86,
+  kelp: [98, -38], kelpR: 40,
+  arena: [-80, -205], arenaR: 72,
+  grotto: [-150, -78],
+};
+function groundY(x, z) {
+  let y = WORLD.floor + (fbm(x * 0.018 + 3, z * 0.018) - 0.5) * 10 + Math.sin(x * 0.12 + z * 0.05) * 0.5 + Math.sin(z * 0.21) * 0.35;
+  const dt = Math.hypot(x - WORLD.trench[0], z - WORLD.trench[1]);
+  const k = smooth(WORLD.trenchR, WORLD.trenchR * 0.42, dt);
+  y -= k * (WORLD.trenchDepth + (fbm(x * 0.07, z * 0.07) - 0.5) * 16);
+  const da = Math.hypot(x - WORLD.arena[0], z - WORLD.arena[1]);
+  const ka = smooth(WORLD.arenaR + 18, WORLD.arenaR - 8, da);
+  y = y * (1 - ka) + (-36 + Math.pow(da / WORLD.arenaR, 2) * 6) * ka;
+  const de = Math.max(Math.abs(x), Math.abs(z));
+  y += smooth(205, 275, de) * 32; // the world's edge rises into cliffs
+  return y;
+}
+
+// ---- Shared shader bits: caustics on what faces up, kelp sway, the axolotl's swim -------
+const U = { time: { value: 0 }, caust: { value: 1 } };
+const CAUSTIC_GLSL = `
+vec2 cH(vec2 p){ p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3))); return fract(sin(p) * 43758.5453); }
+float cCell(vec2 p, float t){
+  vec2 ip = floor(p), fp = fract(p); float d1 = 8.0, d2 = 8.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 g = vec2(float(x), float(y)); vec2 o = cH(ip + g); o = 0.5 + 0.42 * sin(t + 6.2831 * o);
+    vec2 r = g + o - fp; float d = dot(r, r);
+    if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) { d2 = d; }
+  }
+  return sqrt(d2) - sqrt(d1);
+}
+float caustic(vec2 p, float t){
+  float a = cCell(p, t), b = cCell(p * 1.63 + 4.7, t * 1.27);
+  return pow(1.0 - smoothstep(0.0, 0.22, a), 3.0) * 0.75 + pow(1.0 - smoothstep(0.0, 0.18, b), 3.0) * 0.45;
+}`;
+// patch(material, {caustics, sway, bend, rim}): one onBeforeCompile that adds each part asked for
+function patch(mat, o) {
+  mat.metalness = 0;
+  mat.customProgramCacheKey = () => 'ax' + JSON.stringify(Object.keys(o)) + (o.sway || '');
+  mat.onBeforeCompile = sh => {
+    sh.uniforms.uTime = U.time; sh.uniforms.uCaust = U.caust;
+    if (o.bend) Object.assign(sh.uniforms, o.bend);
+    if (o.rim) Object.assign(sh.uniforms, o.rim);
+    let vh = '#include <common>\nvarying vec3 vWPos;\nuniform float uTime;\n';
+    let vb = '#include <begin_vertex>\n';
+    if (o.sway) vb += `{ vec3 ip = vec3(0.0);
+#ifdef USE_INSTANCING
+ip = instanceMatrix[3].xyz;
+#endif
+float hh = clamp(position.y, 0.0, 1.0);
+transformed.x += sin(uTime * 1.05 + ip.x * 0.21 + ip.z * 0.17) * hh * hh * ${o.sway.toFixed(3)};
+transformed.z += cos(uTime * 0.83 + ip.x * 0.13 - ip.z * 0.19) * hh * hh * ${(o.sway * 0.6).toFixed(3)}; }\n`;
+    if (o.morph) { // legs that grow in, a tail that grows longer and deeper (uTail: its length, x), and the vertex's model position for freckles
+      vh += 'uniform float uLegs, uTail, uHalfW;\nattribute float aMidY;\nvarying vec3 vObj;\n';
+      vb += `vObj = position;
+{ float ax = abs(transformed.x), side = smoothstep(uHalfW, uHalfW + 0.05, ax);
+  if (ax > uHalfW) transformed.x = sign(transformed.x) * (uHalfW + (ax - uHalfW) * uLegs);
+  transformed.y = mix(transformed.y, transformed.y * mix(0.25, 1.0, uLegs), side);
+  float tl = smoothstep(-0.26, -0.46, position.z) * (1.0 - side);
+  transformed.y = aMidY + (transformed.y - aMidY) * mix(1.0, 1.0 + (uTail - 1.0) * 0.6, tl);
+  if (position.z < -0.26) transformed.z = -0.26 + (position.z + 0.26) * uTail; }\n`;
+    }
+    if (o.bend) {
+      vh += 'uniform float uPhase, uAmp, uBend, uCurl;\n';
+      vb += `{ float s = clamp((0.16 - position.z) / 0.66, 0.0, 1.0);
+float w = sin(uPhase - position.z * 7.5);
+transformed.x += w * uAmp * (0.3 + s) * s + uBend * s * s;
+transformed.y += sin(uPhase - position.z * 7.5 + 1.4) * uAmp * 0.18 * s + uCurl * s * s;
+transformed.x += sin(uPhase + 1.2) * uAmp * 0.22 * smoothstep(0.2, 0.45, position.z); }\n`;
+    }
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', vh).replace('#include <begin_vertex>', vb)
+      .replace('#include <worldpos_vertex>', `#include <worldpos_vertex>
+{ vec4 wp4 = vec4(transformed, 1.0);
+#ifdef USE_INSTANCING
+wp4 = instanceMatrix * wp4;
+#endif
+vWPos = (modelMatrix * wp4).xyz; }`);
+    let fh = '#include <common>\nvarying vec3 vWPos;\nuniform float uTime;\nuniform float uCaust;\n';
+    let fb = '#include <emissivemap_fragment>\n';
+    if (o.morph) {
+      Object.assign(sh.uniforms, o.morph);
+      fh += `uniform float uSpots, uSpotGlow; uniform vec3 uSpotCol; varying vec3 vObj;
+vec3 axH(vec3 p) { p = vec3(dot(p, vec3(127.1, 311.7, 74.7)), dot(p, vec3(269.5, 183.3, 246.1)), dot(p, vec3(113.5, 271.9, 124.6))); return fract(sin(p) * 43758.5453); }\n`;
+      sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+float axSpot = 0.0;
+{ vec3 q = vObj * 24.0, iq = floor(q), fq = fract(q); float d = 9.0;
+  for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec3 g = vec3(float(x), float(y), float(z)); vec3 o = axH(iq + g); vec3 r = g + o * 0.8 + 0.1 - fq; d = min(d, dot(r, r)); }
+  axSpot = (1.0 - smoothstep(0.05, 0.12, d)) * uSpots;
+  diffuseColor.rgb = mix(diffuseColor.rgb, uSpotCol, axSpot); }`);
+      fb += 'totalEmissiveRadiance += uSpotCol * axSpot * uSpotGlow;\n';
+    }
+    if (o.caustics) {
+      fh += CAUSTIC_GLSL;
+      fb += `{ vec3 wUp = normalize((viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
+float facing = clamp(dot(normal, wUp) * 1.3 - 0.1, 0.0, 1.0);
+float fade = smoothstep(-80.0, -14.0, vWPos.y);
+totalEmissiveRadiance += vec3(0.6, 0.9, 1.0) * caustic(vWPos.xz * 0.17, uTime * 0.75) * facing * fade * uCaust * ${o.caustics.toFixed(2)} * diffuseColor.rgb; }\n`;
+    }
+    if (o.rim) {
+      fh += 'uniform float uRim, uFlash, uGlow;\nuniform vec3 uRimCol;\n';
+      fb += `{ float rim = pow(1.0 - clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0), 2.6);
+totalEmissiveRadiance += uRimCol * rim * uRim + vec3(1.0, 0.25, 0.3) * uFlash + uRimCol * uGlow * (0.25 + rim); }\n`;
+    }
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', fh).replace('#include <emissivemap_fragment>', fb);
+  };
+  mat.needsUpdate = true;
+  return mat;
+}
+
+// ---- The 3D scene -----------------------------------------------------------------------
+const scene3 = new T.Scene();
+const camera = new T.PerspectiveCamera(62, W / H, 0.05, 1200);
+const SHALLOW = new T.Color(0x1b86a6), DEEP = new T.Color(0x020c16);
+scene3.fog = new T.FogExp2(SHALLOW.clone(), 0.011);
+scene3.background = SHALLOW.clone();
+const hemi = new T.HemisphereLight(0xb4f2ff, 0x0d3a48, 1.6); scene3.add(hemi);
+const sun = new T.DirectionalLight(0xfff0d0, 2.4); sun.position.set(30, 100, 20); scene3.add(sun); scene3.add(sun.target);
+const glowLight = new T.PointLight(0xffb8d0, 0, 30, 1.4); scene3.add(glowLight);
+const dummy = new T.Object3D();
+
+// ---- Models: parsed from assets/models.js --------------------------------------------------
+let ready = false, loadError = null, startQueued = false;
+const GLTF = {};
+function b64ToBuf(b64) { const bin = atob(b64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u.buffer; }
+function cloneSkinned(source) { // three.js SkeletonUtils.clone, inlined (the vendored build has no utils)
+  const srcOf = new Map(), cloneOf = new Map(), clone = source.clone();
+  (function walk(a, b) { srcOf.set(b, a); cloneOf.set(a, b); for (let i = 0; i < a.children.length; i++) walk(a.children[i], b.children[i]); })(source, clone);
+  clone.traverse(n => {
+    if (!n.isSkinnedMesh) return;
+    const src = srcOf.get(n);
+    n.skeleton = src.skeleton.clone(); n.bindMatrix.copy(src.bindMatrix);
+    n.skeleton.bones = src.skeleton.bones.map(b => cloneOf.get(b));
+    n.bind(n.skeleton, n.bindMatrix);
+  });
+  return clone;
+}
+function bakeParts(root, rot) { // every mesh's geometry in the model's own space, optionally turned
+  root.updateMatrixWorld(true); const parts = [];
+  root.traverse(o => { if (o.isMesh) { const g = o.geometry.clone(); g.applyMatrix4(o.matrixWorld); if (rot) g.applyMatrix4(rot); parts.push({ geo: g, mat: o.material, name: o.name }); } });
+  return parts;
+}
+function normalize(parts, base) { // longest side 1; base: sits on y = 0, else centred
+  const box = new T.Box3();
+  parts.forEach(p => { p.geo.computeBoundingBox(); box.union(p.geo.boundingBox); });
+  const c = box.getCenter(V3()), s = box.getSize(V3()), k = 1 / (base === 'height' ? s.y : Math.max(s.x, s.y, s.z));
+  const m = new T.Matrix4().makeScale(k, k, k).multiply(new T.Matrix4().makeTranslation(-c.x, base ? -box.min.y : -c.y, -c.z));
+  parts.forEach(p => { p.geo.applyMatrix4(m); p.geo.computeBoundingBox(); p.geo.computeBoundingSphere(); p.geo.computeVertexNormals(); });
+  return parts;
+}
+// Swimmers: [name, turn so the head faces +z]
+const SWIMMERS = { clownfish: 0, bluetang: 0, yellowtang: 0, puffer: 0, lionfish: 0, goblinshark: 0, shark_a: 0 };
+const FISH = {};
+const LIB = {};
+function buildLibrary() {
+  for (const k in SWIMMERS) {
+    const g = GLTF[k], sc = g.scene; sc.updateMatrixWorld(true);
+    sc.traverse(o => { if (o.isMesh) { o.frustumCulled = false; [].concat(o.material).forEach(m => { m.metalness = 0; m.roughness = Math.max(0.45, m.roughness); }); } });
+    const box = new T.Box3().setFromObject(sc), size = box.getSize(V3());
+    FISH[k] = { scene: sc, clips: g.animations, center: box.getCenter(V3()), len: Math.max(size.x, size.y, size.z), yaw: SWIMMERS[k] };
+  }
+  // the axolotl: the newt model, turned so its head faces +z, then recoloured
+  let parts = bakeParts(GLTF.newt.scene);
+  const eye = parts.find(p => p.mat.name === 'Material.001') || parts[0];
+  const all = new T.Box3(); parts.forEach(p => { p.geo.computeBoundingBox(); all.union(p.geo.boundingBox); });
+  const ec = eye.geo.boundingBox.getCenter(V3()), ac = all.getCenter(V3()), sz = all.getSize(V3());
+  const rot = new T.Matrix4();
+  if (sz.x > sz.z) rot.makeRotationY((ec.x > ac.x) ? Math.PI / 2 : -Math.PI / 2);
+  else if (ec.z < ac.z) rot.makeRotationY(Math.PI);
+  parts.forEach(p => p.geo.applyMatrix4(rot));
+  LIB.axolotl = normalize(parts, false);
+  LIB.kelp = normalize(bakeParts(GLTF.kelp.scene), 'height');
+  LIB.seaweed = normalize(bakeParts(GLTF.seaweed.scene), 'height');
+  LIB.anemone = normalize(bakeParts(GLTF.anemone.scene), true);
+  LIB.rock = normalize(bakeParts(GLTF.rock.scene), false);
+  LIB.jelly = normalize(bakeParts(GLTF.jellyfish.scene), false);
+  LIB.corals = [];
+  GLTF.coralset.scene.updateMatrixWorld(true);
+  GLTF.coralset.scene.traverse(o => { if (o.isMesh) { const g = o.geometry.clone(); g.applyMatrix4(o.matrixWorld); LIB.corals.push(normalize([{ geo: g, mat: o.material }], 'height')); } });
+}
+function makeFish(name, length, opts = {}) {
+  const f = FISH[name], inner = cloneSkinned(f.scene), holder = new T.Group(), pivot = new T.Group();
+  inner.position.copy(f.center).multiplyScalar(-1); holder.add(inner);
+  holder.scale.setScalar(1 / f.len); holder.rotation.y = f.yaw; pivot.add(holder); pivot.scale.setScalar(length);
+  if (opts.ownMaterials) inner.traverse(o => { if (o.isMesh) o.material = [].concat(o.material).map(m => m.clone()).reduce((a, m, i, arr) => arr.length > 1 ? arr : m, null); });
+  const mixer = new T.AnimationMixer(inner), acts = {};
+  f.clips.forEach(c => { acts[c.name.split('|').pop()] = mixer.clipAction(c); });
+  const fish = { obj: pivot, inner, mixer, acts, cur: null, len: length };
+  playAnim(fish, acts.Swimming_Normal ? 'Swimming_Normal' : 'Swim');
+  mixer.update(fxr() * 2);
+  return fish;
+}
+function playAnim(fish, name, fade = 0.25) {
+  if (fish.cur === name || !fish.acts[name]) return;
+  const next = fish.acts[name]; next.reset().play();
+  if (fish.cur) fish.acts[fish.cur].crossFadeTo(next, fade, false);
+  fish.cur = name;
+}
+function tintFish(fish, color, amount) {
+  fish.inner.traverse(o => { if (o.isMesh) [].concat(o.material).forEach(m => { if (m.emissive) { m.emissive.set(color); m.emissiveIntensity = amount; } }); });
+}
+function faceAlong(obj, vel, rollZ = 0) {
+  const h = Math.hypot(vel.x, vel.z);
+  if (h + Math.abs(vel.y) < 1e-4) return;
+  obj.rotation.set(-Math.atan2(vel.y, h), Math.atan2(vel.x, vel.z), rollZ, 'YXZ');
+}
+
+// ---- The axolotl: model + recolour + swim shader + feathery gills ------------------------
+// Each stage looks different, and each look shows the part it regrew: legs for the dash, glowing
+// freckles for the glow, a tall paddle tail for the whip, electric gills for the shock.
+const LOOKS = [
+  { name: 'Hatchling', body: 0xf6d6dc, belly: 0xfff4f6, gill: 0xffb3c9, gillGlow: 0x000000, glowAmt: 0, gills: 2, gillSize: 0.5, legs: 0, tail: 0.9, spots: 0, spotCol: 0xffffff, spotGlow: 0, rim: 0xfff2f5, rimAmt: 0.85, aura: 0, electric: 0 },
+  { name: 'Larva', body: 0xf29bb2, belly: 0xffcdd8, gill: 0xff4f8b, gillGlow: 0x5a0020, glowAmt: 0.3, gills: 3, gillSize: 0.85, legs: 1, tail: 1.0, spots: 0, spotCol: 0xffffff, spotGlow: 0, rim: 0xffc2d6, rimAmt: 0.55, aura: 0, electric: 0 },
+  { name: 'Juvenile', body: 0xc6a3ea, belly: 0xefe2ff, gill: 0x9a5cff, gillGlow: 0x2a0a60, glowAmt: 0.4, gills: 3, gillSize: 1.0, legs: 1, tail: 1.08, spots: 1, spotCol: 0x4dff7a, spotGlow: 0.8, rim: 0xd9c2ff, rimAmt: 0.6, aura: 0, electric: 0 },
+  { name: 'Young Axolotl', body: 0xd9874a, belly: 0xf7cf9e, gill: 0xd8282e, gillGlow: 0x400000, glowAmt: 0.3, gills: 3, gillSize: 1.05, legs: 1, tail: 1.5, spots: 0.9, spotCol: 0x4a2410, spotGlow: 0, rim: 0xffc58a, rimAmt: 0.5, aura: 0, electric: 0 },
+  { name: 'Adult Axolotl', body: 0x2e2a3c, belly: 0x504a66, gill: 0x4fc0ff, gillGlow: 0x2a7cff, glowAmt: 1.3, gills: 3, gillSize: 1.15, legs: 1, tail: 1.55, spots: 0.6, spotCol: 0x6fd8ff, spotGlow: 1.4, rim: 0x7fd0ff, rimAmt: 0.9, aura: 0, electric: 1 },
+  { name: 'The Great Axolotl', body: 0xf7c860, belly: 0xfff0c8, gill: 0xff8fc8, gillGlow: 0xffa020, glowAmt: 0.9, gills: 4, gillSize: 1.3, legs: 1, tail: 1.65, spots: 0.55, spotCol: 0xffffff, spotGlow: 1.0, rim: 0xffe9a8, rimAmt: 0.7, aura: 1, electric: 0.5 },
+];
+const EYE_MATS = ['Material.001', 'Material.002'];
+function featherTex() { // white, so each stage's gill colour tints it
+  return canvasTex(64, 256, (g) => {
+    for (let i = 0; i < 36; i++) {
+      const y = 246 - i * 6.6, len = 6 + 22 * Math.sin(Math.PI * Math.min(1, (i + 3) / 38));
+      g.strokeStyle = i % 2 ? '#ffffff' : '#d8d8d8'; g.lineWidth = 3.2; g.lineCap = 'round';
+      g.beginPath(); g.moveTo(32, y); g.quadraticCurveTo(32 - len * 0.6, y - 3, 32 - len, y - 12);
+      g.moveTo(32, y); g.quadraticCurveTo(32 + len * 0.6, y - 3, 32 + len, y - 12); g.stroke();
+    }
+    const grad = g.createLinearGradient(0, 256, 0, 0); grad.addColorStop(0, '#9a9a9a'); grad.addColorStop(1, '#ffffff');
+    g.strokeStyle = grad; g.lineWidth = 6; g.beginPath(); g.moveTo(32, 254); g.quadraticCurveTo(29, 120, 32, 6); g.stroke();
+  });
+}
+let FEATHER = null;
+function tailMidline() { // each body vertex's midline height along the length, for the tail fin to deepen about
+  const parts = LIB.axolotl.filter(p => !EYE_MATS.includes(p.mat.name)); if (parts[0].geo.attributes.aMidY) return;
+  const lo = {}, hi = {}, bin = z => Math.round(z * 40);
+  for (const p of parts) { const P = p.geo.attributes.position; for (let i = 0; i < P.count; i++) { if (Math.abs(P.getX(i)) > 0.13) continue; const b = bin(P.getZ(i)), y = P.getY(i); lo[b] = Math.min(lo[b] ?? y, y); hi[b] = Math.max(hi[b] ?? y, y); } }
+  for (const p of parts) { const P = p.geo.attributes.position, m = new Float32Array(P.count); for (let i = 0; i < P.count; i++) { const b = bin(P.getZ(i)); m[i] = lo[b] !== undefined ? (lo[b] + hi[b]) / 2 : 0; } p.geo.setAttribute('aMidY', new T.BufferAttribute(m, 1)); }
+}
+function makeAxolotl() {
+  tailMidline();
+  const eye = LIB.axolotl.find(p => p.mat.name === 'Material.001') || LIB.axolotl[0], eb = eye.geo.boundingBox;
+  const u = { uPhase: { value: 0 }, uAmp: { value: 0.03 }, uBend: { value: 0 }, uCurl: { value: 0 },
+    uRim: { value: 0.55 }, uFlash: { value: 0 }, uGlow: { value: 0 }, uRimCol: { value: new T.Color(0xffc2d6) },
+    uLegs: { value: 1 }, uTail: { value: 1 }, uHalfW: { value: 0.13 }, uSpots: { value: 0 }, uSpotGlow: { value: 0 }, uSpotCol: { value: new T.Color() } };
+  const root = new T.Group(), body = new T.Group(); root.add(body);
+  const bodyMats = [], bellyMats = [];
+  for (const p of LIB.axolotl) {
+    const isEye = EYE_MATS.includes(p.mat.name), isBody = p.mat.name === 'Material';
+    const m = new T.MeshStandardMaterial({ color: isEye ? 0x120a10 : 0xffffff, roughness: isEye ? 0.15 : 0.55 });
+    m.emissive = new T.Color(0x000000); m.emissiveIntensity = 0.14;
+    if (!isEye) (isBody ? bodyMats : bellyMats).push(m);
+    body.add(new T.Mesh(p.geo, patch(m, isEye ? { bend: u, rim: u } : { bend: u, rim: u, morph: u })));
+  }
+  // gills: up to four feathery fronds a side, fanned back from behind the head
+  FEATHER = FEATHER || featherTex();
+  const gm = new T.MeshStandardMaterial({ map: FEATHER, alphaTest: 0.4, side: T.DoubleSide, roughness: 0.6, emissive: 0x000000, emissiveIntensity: 1 });
+  const gg = new T.PlaneGeometry(0.075, 0.3); gg.translate(0, 0.15, 0);
+  const eu = { uE: { value: 0 }, uT: { value: 0 }, uFl: { value: 0 }, uHot: { value: new T.Color() }, uDeep: { value: new T.Color() } };
+  gm.onBeforeCompile = (sh) => { // current runs base to tip along the barbs: white core, deep colour falloff, whole-gill flash
+    Object.assign(sh.uniforms, eu);
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute float aPh; varying float vPh;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvPh = aPh;');
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uE, uT, uFl; uniform vec3 uHot, uDeep; varying float vPh;')
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      diffuseColor.rgb *= 1.0 - 0.85 * uE; // dim the lit fronds so the current is what reads
+      float ey = vMapUv.y, tip = abs(vMapUv.x - 0.5) * 2.0, p = fract(uT * 0.7 + vPh) * 1.5 - 0.25;
+      float d1 = (ey - p) * 7.0, d2 = (ey - fract(uT * 1.9 + vPh * 2.3)) * 22.0, band = exp(-d1 * d1), band2 = exp(-d2 * d2) * 0.6;
+      float ch = (band + band2) * (0.55 + 0.9 * tip) + 0.22 * ey + uFl * 0.6;
+      vec3 ec = mix(uDeep * 1.3, uHot, clamp(ch * 1.2, 0.0, 1.0)) * (0.3 + ch * 2.2);
+      totalEmissiveRadiance += uE * (min(ec, uHot * 1.8) + vec3(1.0) * smoothstep(1.3, 2.6, ch) * 0.35);`);
+  };
+  const gills = [];
+  for (const side of [-1, 1]) for (let i = 0; i < 4; i++) {
+    const pivot = new T.Group();
+    pivot.position.set(side * (Math.abs(eb.max.x) * 0.95 + 0.015), eb.min.y + (eb.max.y - eb.min.y) * (0.5 - i * 0.2), eb.min.z - 0.09 - i * 0.012);
+    const pg = gg.clone(); pg.setAttribute('aPh', new T.BufferAttribute(new Float32Array(4).fill((i * 0.31 + (side > 0 ? 0.5 : 0)) % 1), 1));
+    const a = new T.Mesh(pg, gm), b = new T.Mesh(pg, gm); b.rotation.y = Math.PI / 2; pivot.add(a, b);
+    pivot.userData = { side, i, baseX: -0.42 - i * 0.12, baseZ: -side * (0.55 + i * 0.36) };
+    body.add(pivot); gills.push(pivot);
+  }
+  const aura = glowSprite(0xffd98a, 2.6, 0); aura.visible = false; body.add(aura);
+  // halo (3 soft blobs per frond) and tip sparks: two additive Points draws, buffers updated in place
+  const mkPts = (n, size) => { const g = new T.BufferGeometry(); g.setAttribute('position', new T.BufferAttribute(new Float32Array(n * 3), 3)); g.setAttribute('color', new T.BufferAttribute(new Float32Array(n * 3), 3));
+    const pt = new T.Points(g, new T.PointsMaterial({ map: glowTex, size, vertexColors: true, transparent: true, blending: T.AdditiveBlending, depthWrite: false, fog: false })); pt.frustumCulled = false; pt.visible = false; body.add(pt); return pt; };
+  const halo = mkPts(24, 0.42), sparks = mkPts(14, 0.05), sp = Array.from({ length: 14 }, () => ({ g: 0, born: -9, life: 0.2, d: new T.Vector3() }));
+  const ax = { root, body, gills, u, gm, bodyMats, bellyMats, aura, glowAmt: 0, electric: 0, eu, halo, sparks, sp, fl: 0, lt: 0, nextFl: 0, prevE: 0 };
+  makeArcs(ax);
+  applyLook(ax, LOOKS[1], LOOKS[1], 0);
+  return ax;
+}
+const _cb = new T.Color();
+function mixHex(out, a, b, k) { return out.set(a).lerp(_cb.set(b), k); }
+function applyLook(ax, A, B, k) { // blend from look A to look B; k 0..1
+  const m = key => lerp(A[key], B[key], k);
+  ax.bodyMats.forEach(mt => { mixHex(mt.color, A.body, B.body, k); mixHex(mt.emissive, A.body, B.body, k); });
+  ax.bellyMats.forEach(mt => { mixHex(mt.color, A.belly, B.belly, k); mixHex(mt.emissive, A.belly, B.belly, k); });
+  mixHex(ax.gm.color, A.gill, B.gill, k); mixHex(ax.gm.emissive, A.gillGlow, B.gillGlow, k);
+  mixHex(ax.u.uSpotCol.value, A.spotCol, B.spotCol, k); mixHex(ax.u.uRimCol.value, A.rim, B.rim, k);
+  ax.u.uLegs.value = m('legs'); ax.u.uTail.value = m('tail'); ax.u.uSpots.value = m('spots'); ax.u.uSpotGlow.value = m('spotGlow'); ax.u.uRim.value = m('rimAmt');
+  ax.glowAmt = m('glowAmt'); ax.electric = m('electric');
+  mixHex(ax.eu.uHot.value, A.rim, B.rim, k); mixHex(ax.eu.uDeep.value, A.gillGlow, B.gillGlow, k); ax.eu.uE.value = ax.electric;
+  ax.gills.forEach(g => { const i = g.userData.i; g.scale.setScalar(Math.max(1e-3, lerp(i < A.gills ? A.gillSize : 0, i < B.gills ? B.gillSize : 0, k))); });
+  const aura = m('aura'); ax.aura.visible = aura > 0.01; ax.aura.material.opacity = aura * 0.3;
+}
+function animateAxolotl(ax, swim, speed01, turn, t) {
+  ax.u.uPhase.value = swim;
+  ax.u.uAmp.value = 0.035 + 0.075 * speed01;
+  ax.u.uBend.value = lerp(ax.u.uBend.value, -turn * 0.12, 0.2);
+  for (const g of ax.gills) {
+    const d = g.userData, flutter = Math.sin(t * (3 + speed01 * 5) + d.i * 1.3 + d.side) * (0.14 + 0.1 * (1 - speed01));
+    g.rotation.set(d.baseX - 0.6 * speed01 + flutter * 0.5, 0, d.baseZ - flutter * d.side * 0.5 + d.side * 0.3 * speed01, 'XYZ');
+  }
+  // electric gills crackle; the rest breathe
+  const crackle = ax.electric > 0 ? (0.6 + 0.4 * Math.sin(t * 37) * Math.sin(t * 13.3)) * ax.electric + (1 - ax.electric) : 0.85 + 0.15 * Math.sin(t * 2);
+  ax.gm.emissiveIntensity = ax.glowAmt * crackle * (1 - 0.7 * ax.electric);
+  electrify(ax, t);
+  if (ax.aura.visible) ax.aura.scale.setScalar(2.4 + Math.sin(t * 1.7) * 0.2);
+}
+// lightning arcs between gill tips: a wide coloured glow and a thin white core, each segment two crossed quads with
+// feathered edges (so they read from any angle and never look like flat ribbons); 2 draws, buffers updated in place
+const ARC_SEG = 64, ARC_TEX = canvasTex(32, 4, (g) => { const r = g.createLinearGradient(0, 0, 32, 0); r.addColorStop(0, 'rgba(255,255,255,0)'); r.addColorStop(0.5, 'rgba(255,255,255,1)'); r.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = r; g.fillRect(0, 0, 32, 4); });
+const _tp = new T.Vector3(), _tips = Array.from({ length: 8 }, () => new T.Vector3()), _pool = Array.from({ length: 24 }, () => new T.Vector3()), _a1 = new T.Vector3(), _a2 = new T.Vector3(), _ad = new T.Vector3();
+let _pi = 0; const pv = () => _pool[_pi++ % _pool.length];
+function makeArcs(ax) {
+  const idx = new Uint16Array(ARC_SEG * 12), uv = new Float32Array(ARC_SEG * 16);
+  for (let q = 0; q < ARC_SEG * 2; q++) { const o = q * 4; idx.set([o, o + 1, o + 2, o + 2, o + 1, o + 3], q * 6); uv.set([0, 0, 1, 0, 0, 1, 1, 1], q * 8); }
+  const mk = () => {
+    const g = new T.BufferGeometry(); g.setAttribute('position', new T.BufferAttribute(new Float32Array(ARC_SEG * 24), 3).setUsage(T.DynamicDrawUsage)); g.setAttribute('uv', new T.BufferAttribute(uv, 2)); g.setIndex(new T.BufferAttribute(idx, 1)); g.setDrawRange(0, 0);
+    const m = new T.Mesh(g, new T.MeshBasicMaterial({ map: ARC_TEX, transparent: true, blending: T.AdditiveBlending, depthWrite: false, side: T.DoubleSide, fog: false })); m.frustumCulled = false; m.visible = false; m.renderOrder = 5; ax.body.add(m); return m;
+  };
+  ax.arc = { glow: mk(), core: mk(), n: 0, step: -1 };
+}
+function arcSeg(A, a, b, wg, wc) {
+  if (A.n >= ARC_SEG) return;
+  _ad.subVectors(b, a); if (_ad.lengthSq() < 1e-8) return; _ad.normalize();
+  _a1.set(0, 1, 0).cross(_ad); if (_a1.lengthSq() < 1e-4) _a1.set(1, 0, 0); _a1.normalize(); _a2.crossVectors(_ad, _a1);
+  for (const [m, w] of [[A.glow, wg], [A.core, wc]]) {
+    const P = m.geometry.attributes.position.array; let o = A.n * 24;
+    for (const q of [_a1, _a2]) for (const e of [a, b]) for (const sg of [-1, 1]) { P[o++] = e.x + q.x * w * sg; P[o++] = e.y + q.y * w * sg; P[o++] = e.z + q.z * w * sg; }
+  }
+  A.n++;
+}
+function arcBolt(A, a, b, w, fork) { // a jittered polyline from a to b that may fork once
+  const L = a.distanceTo(b), N = 5; let prev = a, mid = null;
+  for (let k = 1; k <= N; k++) {
+    const nx = pv().lerpVectors(a, b, k / N); if (k < N) nx.x += (fxr() - 0.5) * L * 0.35, nx.y += (fxr() - 0.5) * L * 0.35, nx.z += (fxr() - 0.5) * L * 0.35;
+    arcSeg(A, prev, nx, w * 5, w); if (k === 2) mid = nx; prev = nx;
+  }
+  if (fork && mid) arcBolt(A, mid, pv().set(fxr() - 0.5, fxr() - 0.5, fxr() - 0.5).multiplyScalar(L * 0.5).add(mid), w * 0.7, false);
+}
+function electrify(ax, t) { // drives the gill current, the flash, the halo and tip sparks, and the arcs
+  const e = ax.electric, dt = clamp(t - ax.lt, 0, 0.1), A = ax.arc;
+  if (t < ax.lt - 0.5) { ax.nextFl = 0; ax.sp.forEach(s => s.born = -9); A.step = -1; } ax.lt = t;
+  ax.halo.visible = ax.sparks.visible = A.glow.visible = A.core.visible = e > 0.02;
+  if (!ax.halo.visible) { ax.eu.uFl.value = 0; ax.prevE = e; return; }
+  // a discharge every second or two, and one the moment the power arrives
+  if (t > ax.nextFl || (ax.prevE < 0.5 && e >= 0.5)) { ax.fl = 1; ax.nextFl = t + 1.1 + fxr() * 1.6; } ax.prevE = e;
+  ax.fl = Math.max(0, ax.fl - dt * 3.2);
+  ax.eu.uT.value = t; ax.eu.uFl.value = ax.fl;
+  // points are sized in world units: scale them with the axolotl, or a grown one's glow shrinks to nothing
+  const ws = ax.root.scale.x * ax.body.scale.x; ax.halo.material.size = 0.16 * ws; ax.sparks.material.size = 0.022 * ws;
+  const hc = ax.eu.uHot.value, hp = ax.halo.geometry.attributes, sk = ax.sparks.geometry.attributes;
+  ax.gills.forEach((g, gi) => {
+    g.updateMatrix(); const ph = (g.userData.i * 0.31 + (g.userData.side > 0 ? 0.5 : 0)) % 1, L = 0.3, on = g.scale.x > 0.3;
+    _tips[gi].set(0, L, 0).applyMatrix4(g.matrix);
+    for (let j = 0; j < 3; j++) {
+      const s = 0.4 + j * 0.3, pul = Math.exp(-Math.pow((s - (((t * 0.7 + ph) % 1) * 1.5 - 0.25)) * 3.5, 2)), n = gi * 3 + j;
+      _tp.set(0, L * s, 0).applyMatrix4(g.matrix); hp.position.setXYZ(n, _tp.x, _tp.y, _tp.z);
+      const v = on ? e * (0.22 + 0.9 * pul + 0.8 * ax.fl) * (j === 2 ? 1.1 + 0.6 * fxr() : 0.8) : 0; hp.color.setXYZ(n, hc.r * v, hc.g * v, hc.b * v);
+    }
+  });
+  ax.sp.forEach((s, n) => {
+    if (t - s.born > s.life && fxr() < dt * (4 + 20 * ax.fl)) { s.g = Math.floor(fxr() * 8); s.born = t; s.life = 0.15 + fxr() * 0.25; s.d.set(fxr() - 0.5, fxr() - 0.2, fxr() - 0.5).multiplyScalar(0.25); }
+    const g = ax.gills[s.g], a = (t - s.born) / s.life, v = a < 1 && g.scale.x > 0.3 ? e * (1 - a) * 1.6 : 0;
+    _tp.copy(_tips[s.g]).addScaledVector(s.d, a); sk.position.setXYZ(n, _tp.x, _tp.y, _tp.z);
+    sk.color.setXYZ(n, (0.3 + hc.r * 0.7) * v, (0.3 + hc.g * 0.7) * v, (0.3 + hc.b * 0.7) * v);
+  });
+  hp.position.needsUpdate = hp.color.needsUpdate = sk.position.needsUpdate = sk.color.needsUpdate = true;
+  // arcs: the glow takes the look's colours, the core is near white; new bolts 20 times a second so they crackle
+  A.glow.material.color.copy(ax.eu.uDeep.value).lerp(hc, 0.5); A.core.material.color.copy(hc).lerp(_cb.set(0xffffff), 0.35);
+  A.glow.material.opacity = e * (0.55 + 0.45 * ax.fl); A.core.material.opacity = e * (0.75 + 0.25 * ax.fl);
+  const step = Math.floor(t * 20); if (step === A.step) return; A.step = step; A.n = 0;
+  const tip = (side, i) => { const g = ax.gills[side * 4 + i]; return g.scale.x > 0.3 ? _tips[side * 4 + i] : null; }, burst = ax.fl > 0.35;
+  for (let side = 0; side < 2; side++) {
+    if (burst) { for (let i = 0; i < 3; i++) { const a = tip(side, i), b = tip(side, i + 1); if (a && b && fxr() < 0.85) arcBolt(A, a, b, 0.004, false); } }
+    else if (fxr() < 0.45 * e) { const i = Math.floor(fxr() * 3), a = tip(side, i), b = tip(side, i + 1); if (a && b) arcBolt(A, a, b, 0.0045, false); }
+    const a = tip(side, Math.floor(fxr() * 4)); // a short hop off a tip into the water, only in a discharge
+    if (burst && a && fxr() < 0.6 * e) arcBolt(A, a, pv().set((side ? 1 : -1) * (0.05 + fxr() * 0.06), fxr() * 0.1, fxr() * 0.1 - 0.08).add(a), 0.004, false);
+  }
+  for (const m of [A.glow, A.core]) { m.geometry.attributes.position.needsUpdate = true; m.geometry.setDrawRange(0, A.n * 12); }
+}
+function lookAt(i) { return LOOKS[clamp(i, 0, LOOKS.length - 1)]; }
+
+// ---- World build ---------------------------------------------------------------------------
+const colliders = []; // rocks: {p: Vector3, r}
+const pillars = [];   // arena pillars: {x, z, r}
+let player3, shadowMesh, snow, rays = [], surfaceMesh, gateObjs = [], ambient = [], figScene, figCam, figures = [];
+const BUBBLE_GEO = new T.SphereGeometry(1, 14, 10);
+const bubbleU = { uRim: { value: 1.1 }, uFlash: { value: 0 }, uGlow: { value: 0 }, uRimCol: { value: new T.Color(0xd8fbff) } };
+const goldU = { uRim: { value: 1.4 }, uFlash: { value: 0 }, uGlow: { value: 0.5 }, uRimCol: { value: new T.Color(0xffe28a) } };
+const bubbleMat = patch(new T.MeshStandardMaterial({ color: 0x9ae8ff, transparent: true, opacity: 0.42, roughness: 0.05, depthWrite: false }), { rim: bubbleU });
+const goldMat = patch(new T.MeshStandardMaterial({ color: 0xffd36b, transparent: true, opacity: 0.7, roughness: 0.1, depthWrite: false, emissive: 0x5a3a00 }), { rim: goldU });
+const glowTex = canvasTex(64, 64, (g) => { const r = g.createRadialGradient(32, 32, 0, 32, 32, 32); r.addColorStop(0, 'rgba(255,255,255,1)'); r.addColorStop(0.3, 'rgba(255,255,255,0.45)'); r.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = r; g.fillRect(0, 0, 64, 64); });
+const shadowTex = canvasTex(64, 64, (g) => { const r = g.createRadialGradient(32, 32, 0, 32, 32, 32); r.addColorStop(0, 'rgba(0,10,20,0.75)'); r.addColorStop(1, 'rgba(0,10,20,0)'); g.fillStyle = r; g.fillRect(0, 0, 64, 64); });
+function glowSprite(color, size, opacity = 1) {
+  const s = new T.Sprite(new T.SpriteMaterial({ map: glowTex, color, transparent: true, opacity, blending: T.AdditiveBlending, depthWrite: false }));
+  s.scale.setScalar(size); return s;
+}
+function makeBubbleRing(radius, gold, count = 22) {
+  const m = new T.InstancedMesh(BUBBLE_GEO, gold ? goldMat : bubbleMat, count), r = makeRand(count * 7 + Math.round(radius * 100));
+  for (let i = 0; i < count; i++) {
+    const a = i / count * Math.PI * 2, s = radius * (0.09 + r() * 0.06);
+    dummy.position.set(Math.cos(a) * radius, Math.sin(a) * radius, (r() - 0.5) * radius * 0.08);
+    dummy.rotation.set(0, 0, 0); dummy.scale.setScalar(s); dummy.updateMatrix(); m.setMatrixAt(i, dummy.matrix);
+  }
+  m.computeBoundingSphere();
+  const g = new T.Group(); g.add(m); g.userData.radius = radius; return g;
+}
+function scatter(parts, list, flags, tint) {
+  const meshes = [];
+  for (const p of parts) {
+    const mat = p.matOverride || p.mat;
+    const m = new T.InstancedMesh(p.geo, mat, list.length);
+    list.forEach((it, i) => {
+      dummy.position.set(it.x, it.y, it.z); dummy.rotation.set(it.rx || 0, it.ry || 0, it.rz || 0);
+      dummy.scale.set(it.s * (it.sx || 1), it.s * (it.sy || 1), it.s * (it.sx || 1)); dummy.updateMatrix(); m.setMatrixAt(i, dummy.matrix);
+      if (tint) m.setColorAt(i, tint(it, i));
+    });
+    m.computeBoundingSphere(); scene3.add(m); meshes.push(m);
+  }
+  return meshes;
+}
+function buildWorld() {
+  const wr = makeRand(7);
+  // floor
+  const seg = CHEAP ? 140 : 230, size = 580;
+  const geo = new T.PlaneGeometry(size, size, seg, seg); geo.rotateX(-Math.PI / 2);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) pos.setY(i, groundY(pos.getX(i), pos.getZ(i)));
+  geo.computeVertexNormals();
+  const col = new Float32Array(pos.count * 3), nrm = geo.attributes.normal, sand = new T.Color(0xe2cf9e), sand2 = new T.Color(0xc9b483), rock = new T.Color(0x4f5d60), deep = new T.Color(0x2b3640), c = new T.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i), slope = 1 - nrm.getY(i);
+    c.copy(sand).lerp(sand2, vnoise(x * 0.15, z * 0.15)).lerp(rock, clamp(slope * 3.2 - 0.25, 0, 1)).lerp(deep, smooth(-40, -100, y));
+    col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+  }
+  geo.setAttribute('color', new T.BufferAttribute(col, 3));
+  scene3.add(new T.Mesh(geo, patch(new T.MeshStandardMaterial({ vertexColors: true, roughness: 0.96 }), { caustics: 1.4 })));
+  // the surface, seen from below
+  const surfTex = canvasTex(256, 256, (g) => {
+    g.fillStyle = '#7fe6ff'; g.fillRect(0, 0, 256, 256); const r = makeRand(3);
+    for (let i = 0; i < 90; i++) { g.fillStyle = `rgba(255,255,255,${0.15 + r() * 0.35})`; g.beginPath(); g.ellipse(r() * 256, r() * 256, 6 + r() * 26, 3 + r() * 8, r() * 3, 0, 7); g.fill(); }
+  });
+  surfTex.wrapS = surfTex.wrapT = T.RepeatWrapping; surfTex.repeat.set(40, 40);
+  surfaceMesh = new T.Mesh(new T.PlaneGeometry(1400, 1400), new T.MeshBasicMaterial({ map: surfTex, transparent: true, opacity: 0.75, side: T.DoubleSide, fog: true }));
+  surfaceMesh.rotation.x = Math.PI / 2; surfaceMesh.position.y = WORLD.surface; scene3.add(surfaceMesh);
+  // light shafts from the surface
+  const rayTex = canvasTex(64, 256, (g) => {
+    const v = g.createLinearGradient(0, 0, 0, 256); v.addColorStop(0, 'rgba(255,255,240,0.9)'); v.addColorStop(1, 'rgba(255,255,240,0)');
+    g.fillStyle = v; g.fillRect(0, 0, 64, 256); g.globalCompositeOperation = 'destination-in';
+    const h = g.createLinearGradient(0, 0, 64, 0); h.addColorStop(0, 'rgba(0,0,0,0)'); h.addColorStop(0.5, 'rgba(0,0,0,1)'); h.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = h; g.fillRect(0, 0, 64, 256);
+  });
+  for (let i = 0; i < 18; i++) {
+    const m = new T.Mesh(new T.PlaneGeometry(1, 1), new T.MeshBasicMaterial({ map: rayTex, transparent: true, opacity: 0.16, blending: T.AdditiveBlending, depthWrite: false, side: T.DoubleSide, fog: false, color: 0xd8f6ff }));
+    m.userData = { ox: (wr() - 0.5) * 140, oz: (wr() - 0.5) * 140, w: 3 + wr() * 7, h: 50 + wr() * 30, ph: wr() * 6 };
+    m.geometry.translate(0, -0.5, 0); scene3.add(m); rays.push(m);
+  }
+  // marine snow
+  const N = CHEAP ? 500 : 1400, sp = new Float32Array(N * 3), sd = new Float32Array(N);
+  for (let i = 0; i < N; i++) { sp[i * 3] = wr() * 60; sp[i * 3 + 1] = wr() * 60; sp[i * 3 + 2] = wr() * 60; sd[i] = wr(); }
+  const sg = new T.BufferGeometry(); sg.setAttribute('position', new T.BufferAttribute(sp, 3)); sg.setAttribute('aSeed', new T.BufferAttribute(sd, 1));
+  snow = new T.Points(sg, new T.ShaderMaterial({
+    transparent: true, depthWrite: false,
+    uniforms: { uCam: { value: V3() }, uTime: U.time, uAlpha: { value: 0.55 }, uPR: { value: renderer.getPixelRatio() } },
+    vertexShader: `uniform vec3 uCam; uniform float uTime, uPR; attribute float aSeed; varying float vFade;
+      void main(){ vec3 p = position + vec3(sin(uTime * 0.3 + aSeed * 6.0) * 0.6, -uTime * 0.3, cos(uTime * 0.23 + aSeed * 4.0) * 0.6);
+      p = mod(p - uCam + 30.0, 60.0) - 30.0 + uCam; vec4 mv = modelViewMatrix * vec4(p, 1.0); gl_Position = projectionMatrix * mv;
+      gl_PointSize = (1.2 + aSeed * 2.4) * uPR * (260.0 / max(-mv.z, 0.5)); vFade = clamp(1.0 - (-mv.z) / 30.0, 0.0, 1.0); }`,
+    fragmentShader: `uniform float uAlpha; varying float vFade; void main(){ float d = length(gl_PointCoord - 0.5); if (d > 0.5) discard; gl_FragColor = vec4(0.88, 0.97, 1.0, (1.0 - d * 2.0) * vFade * uAlpha); }`,
+  }));
+  snow.frustumCulled = false; scene3.add(snow);
+
+  // decor materials
+  const kelpParts = LIB.kelp.map(p => ({ ...p, matOverride: patch(p.mat.clone(), { sway: 0.16, caustics: 0.5 }) }));
+  const weedParts = LIB.seaweed.map(p => ({ ...p, matOverride: patch(p.mat.clone(), { sway: 0.22, caustics: 0.6 }) }));
+  const anemParts = LIB.anemone.map(p => ({ ...p, matOverride: patch(p.mat.clone(), { sway: 0.06, caustics: 0.8 }) }));
+  const rockMat = patch(new T.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95, flatShading: true }), { caustics: 1.2 });
+  const rockParts = LIB.rock.map(p => ({ ...p, matOverride: rockMat }));
+  const rockTint = (it) => new T.Color().setHSL(0.48 + wr() * 0.08, 0.06 + wr() * 0.06, 0.32 + wr() * 0.16);
+  const notTrench = (x, z) => Math.hypot(x - WORLD.trench[0], z - WORLD.trench[1]) > WORLD.trenchR + 4;
+  const notArena = (x, z) => Math.hypot(x - WORLD.arena[0], z - WORLD.arena[1]) > WORLD.arenaR - 4;
+  // keep the spawn, every gate and the Bubble Run's path clear of anything that blocks the view
+  const blocked = (it) => Math.hypot(it.x - WORLD.spawn[0], it.z - WORLD.spawn[2]) < 14 ||
+    GATES.some(g => Math.hypot(it.x - g.pos.x, it.z - g.pos.z) < 10) ||
+    (it.s > 1.8 && Math.abs(it.x) < 24 && it.z < 24 && it.z > -112);
+  const place = (n, area, fn) => { const out = []; let guard = 0; while (out.length < n && guard++ < n * 30) { const [x, z] = area(); if (!notTrench(x, z)) continue; if (!notArena(x, z)) continue; const it = fn(x, z); if (it && !blocked(it)) out.push(it); } return out; };
+  const disc = (cx, cz, r) => () => { const a = wr() * 6.283, d = Math.sqrt(wr()) * r; return [cx + Math.cos(a) * d, cz + Math.sin(a) * d]; };
+  const anywhere = () => [(wr() - 0.5) * 440, (wr() - 0.5) * 440];
+  // kelp: a tall forest east, and loose stands elsewhere
+  const kelp = place(CHEAP ? 120 : 230, disc(WORLD.kelp[0], WORLD.kelp[1], WORLD.kelpR + 8), (x, z) => { const s = 12 + wr() * 14; return { x, z, y: groundY(x, z) - 0.5, s, sx: 0.4 + wr() * 0.2, ry: wr() * 6.3 }; })
+    .concat(place(60, anywhere, (x, z) => { const s = 8 + wr() * 10; return { x, z, y: groundY(x, z) - 0.5, s, sx: 0.4 + wr() * 0.2, ry: wr() * 6.3 }; }));
+  scatter(kelpParts, kelp, {}, () => new T.Color().setHSL(0.2 + wr() * 0.06, 0.45, 0.42 + wr() * 0.15));
+  // seaweed tufts everywhere
+  scatter(weedParts, place(CHEAP ? 180 : 360, anywhere, (x, z) => ({ x, z, y: groundY(x, z) - 0.2, s: 1.4 + wr() * 3, ry: wr() * 6.3 })));
+  // the coral reef around the start and the Bubble Run
+  const reefArea = () => [(wr() - 0.5) * 110, 60 - wr() * 175];
+  LIB.corals.forEach((cp, ci) => {
+    const list = place(CHEAP ? 22 : 40, reefArea, (x, z) => { const s = 0.9 + Math.pow(wr(), 2) * 4.5; return { x, z, y: groundY(x, z) - 0.15 * s, s, ry: wr() * 6.3 }; });
+    scatter(cp.map(p => ({ ...p, matOverride: patch(p.mat.clone(), { caustics: 1.0 }) })), list, {}, () => new T.Color().setHSL(wr(), 0.25, 0.85));
+  });
+  scatter(anemParts, place(70, reefArea, (x, z) => { const s = 1.2 + wr() * 2.2; return { x, z, y: groundY(x, z) - 0.2 * s, s, ry: wr() * 6.3 }; }), {}, () => new T.Color().setHSL(0.9 + wr() * 0.15, 0.5, 0.75));
+  // boulders: some across the map, a rock field on the shark route, rocks on the trench rim
+  const rocks = place(110, anywhere, (x, z) => { const s = 2 + Math.pow(wr(), 2) * 12; return { x, z, y: groundY(x, z) + s * 0.12, s, sy: 0.6 + wr() * 0.5, ry: wr() * 6.3, rx: wr() * 0.4 }; });
+  const route = () => { const t = wr(), [ax, az] = [-50, 70], [bx, bz] = WORLD.grotto; return [lerp(ax, bx, t) + (wr() - 0.5) * 60, lerp(az, bz, t) + (wr() - 0.5) * 60]; };
+  rocks.push(...place(45, route, (x, z) => { const s = 5 + wr() * 10; return { x, z, y: groundY(x, z) + s * 0.2, s, sy: 0.7 + wr() * 0.8, ry: wr() * 6.3 }; }));
+  for (let i = 0; i < 40; i++) { const a = i / 40 * 6.283 + wr() * 0.1, d = WORLD.trenchR * (0.5 + wr() * 0.35), x = WORLD.trench[0] + Math.cos(a) * d, z = WORLD.trench[1] + Math.sin(a) * d, s = 4 + wr() * 7; rocks.push({ x, z, y: groundY(x, z) + s * 0.1, s, sy: 0.8 + wr() * 0.6, ry: wr() * 6.3 }); }
+  scatter(rockParts, rocks, {}, rockTint);
+  rocks.forEach(r => colliders.push({ p: V3(r.x, r.y, r.z), r: r.s * 0.42 * Math.min(1, (r.sy || 1) * 1.1) }));
+  // the arena: a ring of stacked-rock pillars
+  const pil = [];
+  for (let i = 0; i < 8; i++) {
+    const a = i / 8 * 6.283 + 0.2, x = WORLD.arena[0] + Math.cos(a) * 42, z = WORLD.arena[1] + Math.sin(a) * 42, gy = groundY(x, z);
+    for (let k = 0; k < 9; k++) pil.push({ x: x + (wr() - 0.5) * 1.2, z: z + (wr() - 0.5) * 1.2, y: gy + k * 4.6 + 1, s: 10.5 - k * 0.45, sy: 1, ry: wr() * 6.3 });
+    pillars.push({ x, z, r: 4.6, top: gy + 42 });
+  }
+  scatter(rockParts, pil, {}, () => new T.Color().setHSL(0.55, 0.08, 0.3 + wr() * 0.1));
+  // the grotto at the end of the shark chase: an arch of big rocks and anemones
+  const [gx, gz] = WORLD.grotto, arch = [];
+  for (let i = 0; i < 9; i++) { const a = Math.PI * i / 8, x = gx + Math.cos(a) * 16, z = gz, y = groundY(gx, gz) + Math.sin(a) * 16; arch.push({ x, z: z + (wr() - 0.5) * 2, y, s: 7 + wr() * 2, ry: wr() * 6.3 }); }
+  scatter(rockParts, arch, {}, () => new T.Color(0x5e6f70));
+  scatter(anemParts, place(16, disc(gx, gz, 14), (x, z) => ({ x, z, y: groundY(x, z), s: 2 + wr() * 2.5, ry: wr() * 6.3 })), {}, () => new T.Color().setHSL(0.08, 0.7, 0.7));
+
+  // the player
+  player3 = makeAxolotl(); scene3.add(player3.root);
+  shadowMesh = new T.Mesh(new T.PlaneGeometry(1, 1), new T.MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false }));
+  shadowMesh.rotation.x = -Math.PI / 2; scene3.add(shadowMesh);
+  // reef fish that live here, harmless
+  const kinds = ['clownfish', 'bluetang', 'yellowtang'];
+  for (let i = 0; i < (CHEAP ? 12 : 27); i++) {
+    const school = Math.floor(i / 3), kind = kinds[school % 3], f = makeFish(kind, 1.1 + wr() * 0.6);
+    const hx = (wr() - 0.5) * 120 + (school % 2 ? 60 : -20), hz = 40 - wr() * 160;
+    f.home = V3(hx, groundY(hx, hz) + 4 + wr() * 8, hz); f.r = 6 + wr() * 10; f.ph = wr() * 6.3; f.w = (0.25 + wr() * 0.25) * (wr() < 0.5 ? -1 : 1);
+    f.flee = V3(); f.pos = f.home.clone(); f.prev = f.home.clone();
+    scene3.add(f.obj); ambient.push(f);
+  }
+  // gates for each trial
+  GATES.forEach((g, i) => {
+    const r = 3.4 * stageSize(i), ring = makeBubbleRing(r, true, 30);
+    ring.position.copy(g.pos); ring.rotation.y = g.yaw; scene3.add(ring);
+    const beam = new T.Mesh(new T.CylinderGeometry(r * 0.35, r * 0.35, 200, 16, 1, true), new T.MeshBasicMaterial({ map: rayTex, color: 0xffd36b, transparent: true, opacity: 0.35, blending: T.AdditiveBlending, depthWrite: false, side: T.DoubleSide, fog: false }));
+    beam.geometry.rotateX(Math.PI); beam.geometry.translate(0, 100, 0); beam.position.copy(g.pos);
+    scene3.add(beam); gateObjs.push({ ring, beam });
+  });
+}
+
+// ---- Layout of the trials -------------------------------------------------------------------
+function stageSize(i) { return tune.size_1 * Math.pow(tune.growth, i); }
+function gatePos(x, z, i) { return V3(x, Math.min(groundY(x, z) + 4 + 2.2 * stageSize(i), WORLD.surface - 8), z); }
+function faceTo(g, x, z) { return Math.atan2(x - g.x, z - g.z); } // the yaw that looks from gate g toward x, z
+const GATES = [
+  { name: 'Trial 1: The Bubble Run', goal: 'Swim through every bubble ring before the clock runs out', reward: 'dash', pos: gatePos(0, 14, 0), to: [0, -60] },
+  { name: 'Trial 2: The Kelp Watch', goal: 'Gather the pearls in the kelp. Lionfish are watching: move slowly in their sight', reward: 'glow', pos: gatePos(56, -36, 1), to: [98, -38] },
+  { name: 'Trial 3: The Dark Trench', goal: 'Dive into the trench, find the lost eggs, and swim back out', reward: 'whip', pos: gatePos(62, 48, 2), to: [62, 98] },
+  { name: 'Trial 4: The Shark Chase', goal: 'Reach the grotto alive. Whip a shark to stun it', reward: 'shock', pos: gatePos(-50, 70, 3), to: [-150, -78] },
+  { name: 'The Goblin Shark', goal: 'Make it charge into a pillar, then shock it while it is dazed', reward: 'final', pos: gatePos(-80, -126, 4), to: [-80, -205] },
+];
+GATES.forEach(g => { g.yaw = faceTo(g.pos, g.to[0], g.to[1]); });
+const STAGE_NAMES = ['Hatchling', 'Larva', 'Juvenile', 'Young Axolotl', 'Adult Axolotl', 'The Great Axolotl'];
+const REWARD_TEXT = {
+  dash: ['Regrew: strong legs', 'Press Space to DASH'],
+  glow: ['Regrew: glowing skin', 'You now light up the dark'],
+  whip: ['Regrew: a mighty tail', 'Press X to TAIL WHIP'],
+  shock: ['Regrew: electric gills', 'Your tail whip now SHOCKS'],
+  final: ['You are the Great Axolotl', 'The whole ocean is yours'],
+};
+
+// ---- Effects: bubbles, shockwaves, sparks (not gameplay; their own random) -----------------
+const fx = { bubbles: [], waves: [] };
+let arcLines;
+function initFx() {
+  for (let i = 0; i < 90; i++) { const m = new T.Mesh(BUBBLE_GEO, bubbleMat); m.visible = false; scene3.add(m); fx.bubbles.push({ m, life: 0 }); }
+  for (let i = 0; i < 4; i++) {
+    const m = new T.Mesh(new T.TorusGeometry(1, 0.06, 8, 48), new T.MeshBasicMaterial({ color: 0xbff8ff, transparent: true, blending: T.AdditiveBlending, depthWrite: false }));
+    m.visible = false; scene3.add(m); fx.waves.push({ m, life: 0 });
+  }
+  arcLines = new T.LineSegments(new T.BufferGeometry().setAttribute('position', new T.BufferAttribute(new Float32Array(64 * 6), 3)), new T.LineBasicMaterial({ color: 0xfff27a, transparent: true, blending: T.AdditiveBlending, depthWrite: false }));
+  arcLines.frustumCulled = false; arcLines.visible = false; scene3.add(arcLines);
+}
+function puff(p, n, size, spread = 1, up = 2) {
+  for (let k = 0; k < n; k++) {
+    const b = fx.bubbles.find(b => b.life <= 0); if (!b) return;
+    b.life = 1 + fxr() * 1.2; b.max = b.life; b.s = size * (0.3 + fxr() * 0.7);
+    b.p = p.clone().add(V3((fxr() - 0.5) * spread, (fxr() - 0.5) * spread, (fxr() - 0.5) * spread));
+    b.v = V3((fxr() - 0.5) * spread * 2, up * (0.5 + fxr()), (fxr() - 0.5) * spread * 2);
+  }
+}
+function wave(p, radius, color, face) {
+  const w = fx.waves.find(w => w.life <= 0) || fx.waves[0];
+  w.life = 0.45; w.p = p.clone(); w.r = radius; w.m.material.color.set(color); w.m.rotation.set(Math.PI / 2, 0, 0);
+  if (face) w.m.rotation.set(0, face, 0);
+}
+function stepFx(dt) {
+  for (const b of fx.bubbles) {
+    if (b.life <= 0) { b.m.visible = false; continue; }
+    b.life -= dt; b.v.multiplyScalar(Math.exp(-1.8 * dt)); b.v.y += 3 * dt; b.p.addScaledVector(b.v, dt);
+    b.m.visible = true; b.m.position.copy(b.p); b.m.scale.setScalar(b.s * Math.min(1, (b.max - b.life) * 6) * (b.life < 0.15 ? b.life / 0.15 : 1));
+  }
+  for (const w of fx.waves) {
+    if (w.life <= 0) { w.m.visible = false; continue; }
+    w.life -= dt; const k = 1 - w.life / 0.45;
+    w.m.visible = true; w.m.position.copy(w.p); w.m.scale.setScalar(w.r * (0.2 + k)); w.m.material.opacity = (1 - k) * 0.9;
+  }
+}
+function drawArcs(center, radius, on) {
+  arcLines.visible = on; if (!on) return;
+  const a = arcLines.geometry.attributes.position;
+  for (let i = 0; i < 64; i++) {
+    const ang = fxr() * 6.283, el = (fxr() - 0.5) * 1.6, r1 = radius * fxr(), r2 = r1 + radius * 0.25;
+    const d = V3(Math.cos(ang) * Math.cos(el), Math.sin(el), Math.sin(ang) * Math.cos(el));
+    a.setXYZ(i * 2, center.x + d.x * r1, center.y + d.y * r1, center.z + d.z * r1);
+    a.setXYZ(i * 2 + 1, center.x + d.x * r2 + (fxr() - 0.5) * radius * 0.2, center.y + d.y * r2 + (fxr() - 0.5) * radius * 0.2, center.z + d.z * r2);
+  }
+  a.needsUpdate = true;
+}
+
+// ---- State ---------------------------------------------------------------------------------
+let scene, state;
+const trialObjs = [];
+function addObj(o) { scene3.add(o); trialObjs.push(o); return o; }
+function clearTrialObjs() { trialObjs.forEach(o => scene3.remove(o)); trialObjs.length = 0; }
+function newPlayer(stage) {
+  const g = stage === 0 ? null : GATES[stage - 1];
+  const pos = stage === 0 ? V3(...WORLD.spawn) : g.pos.clone();
+  return { pos, prev: pos.clone(), vel: V3(), yaw: stage === 0 ? Math.PI : g.yaw, turnVel: 0, pitch: 0, roll: 0,
+    size: stageSize(stage), stroke: 0, sq: 0, sqv: 0, dashCd: 0, whipCd: 0, whipT: 0, inv: 0, hearts: tune.hearts, flash: 0 };
+}
+function reset() {
+  seed = Number(params.get('seed')) || CONFIG.seed;
+  if (!ready) { state = { t: 0, score: 0, gained: '' }; return; }
+  clearTrialObjs();
+  const stage = clamp(Number(params.get('stage')) || 0, 0, 4);
+  state = { t: 0, score: 0, gained: '', hits: 0, stage, mode: 'go', trial: null, banner: null, fail: 0, shake: 0, hurt: 0, fovKick: 0,
+    ab: { dash: stage > 0, glow: stage > 1, whip: stage > 2, shock: stage > 3 }, p: newPlayer(stage), cam: null, grow: null, timer: null };
+  state.banner = { title: stage === 0 ? 'Follow the golden light' : GATES[stage].name, sub: stage === 0 ? 'Swim to the first trial gate' : 'Swim to the gate to begin', t: 4 };
+  applyLook(player3, lookAt(stage), lookAt(stage), 0);
+  if (params.get('trial') === '1') { state.p.pos.copy(GATES[stage].pos); state.p.prev.copy(state.p.pos); state.p.yaw = GATES[stage].yaw; startTrial(stage); } // ?stage=N&trial=1: practise one trial
+  snapCamera();
+}
+function snapCamera() {
+  const P = state.p, look = P.pos.clone().add(V3(0, P.size * 0.45, 0));
+  state.cam = { yaw: P.yaw, pitch: -tune.cam_pitch, dist: tune.cam_dist * P.size, lookIdle: 9, look, pos: look.clone().addScaledVector(fwdOf(P.yaw, -tune.cam_pitch), -tune.cam_dist * P.size) };
+  state.cam.prev = state.cam.pos.clone(); state.cam.prevLook = state.cam.look.clone();
+}
+
+// ---- The player: swimming --------------------------------------------------------------------
+function cruise(P) { return tune.swim_accel * Math.pow(P.size, tune.speed_scale) / tune.water_drag; }
+function stepPlayer(dt, control) {
+  const P = state.p, sp = Math.pow(P.size, tune.speed_scale);
+  P.prev.copy(P.pos);
+  const mx = control ? (held('ArrowRight') ? 1 : 0) - (held('ArrowLeft') ? 1 : 0) : 0;
+  const my = control ? (held('ArrowUp') ? 1 : 0) - (held('ArrowDown') ? 1 : 0) : 0;
+  // arrows swim forward, back, left and right of where the camera looks; the body turns to that way
+  let turnIn = 0, fwdIn = 0;
+  if (mx || my) {
+    const want = state.cam.yaw + Math.atan2(-mx, my), d = angDiff(P.yaw, want);
+    turnIn = clamp(d * 2.5, -1, 1); fwdIn = clamp(Math.cos(d) * 1.4, 0.15, 1);
+  }
+  const upIn = control ? ((held('ShiftLeft') || held('ShiftRight')) ? 1 : 0) - ((held('ControlLeft') || held('ControlRight') || held('KeyC')) ? 1 : 0) : 0;
+  P.turnVel += (turnIn * tune.turn_rate - P.turnVel) * Math.min(1, tune.turn_smooth * dt);
+  P.yaw += P.turnVel * dt;
+  const f = fwdOf(P.yaw), right = V3(Math.cos(P.yaw), 0, -Math.sin(P.yaw));
+  // a tail beat drives each stroke; thrust surges with it
+  const effort = Math.max(Math.abs(fwdIn), Math.abs(upIn) * 0.6, Math.abs(turnIn) * 0.3);
+  P.stroke += dt * (0.8 + tune.tail_beat * effort) * Math.PI * 2;
+  const surge = 1 + tune.stroke_surge * Math.sin(P.stroke);
+  P.vel.addScaledVector(f, fwdIn * tune.swim_accel * sp * surge * dt);
+  P.vel.y += (upIn * tune.rise_accel * sp + Math.sin(state.t * 1.3) * tune.bob * sp) * dt;
+  // water: drag along the body, more sideways, so turns carve instead of skid
+  const along = P.vel.dot(f), side = P.vel.dot(right), vy = P.vel.y;
+  const a2 = along * Math.exp(-tune.water_drag * dt), s2 = side * Math.exp(-tune.side_drag * dt), y2 = vy * Math.exp(-tune.water_drag * 1.1 * dt);
+  P.vel.copy(f).multiplyScalar(a2).addScaledVector(right, s2); P.vel.y = y2;
+  // trial currents, and the gentle current that carries a hatchling from the reef to the first gate
+  if (state.trial && state.trial.current) state.trial.current(P, dt);
+  if (state.mode === 'go' && state.stage === 0) { const to = GATES[0].pos.clone().sub(P.pos), d = to.length(); if (d > 2 && d < 40) P.vel.addScaledVector(to.normalize(), tune.start_current * dt); }
+  P.pos.addScaledVector(P.vel, dt);
+  collide(P, P.size * 0.28, true);
+  // abilities
+  P.dashCd = Math.max(0, P.dashCd - dt); P.whipCd = Math.max(0, P.whipCd - dt); P.whipT = Math.max(0, P.whipT - dt);
+  if (control && pressed('Space') && state.ab.dash && P.dashCd <= 0) {
+    P.vel.addScaledVector(fwdOf(P.yaw, P.pitch), tune.dash_speed * sp); P.dashCd = tune.dash_cooldown;
+    P.sqv += 9 * tune.squash; state.fovKick = 1; puff(P.pos, 10, P.size * 0.12, P.size * 0.5, 1); sfx.dash(); events.push('dash');
+  }
+  if (control && pressed('KeyX') && state.ab.whip && P.whipCd <= 0) {
+    P.whipCd = tune.whip_cooldown; P.whipT = 0.4;
+    const r = tune.whip_radius * P.size * (state.ab.shock ? tune.shock_radius : 1);
+    wave(P.pos, r, state.ab.shock ? 0xfff27a : 0xbff8ff); sfx.whip(state.ab.shock); P.sqv -= 5 * tune.squash; events.push('whip');
+    if (state.trial && state.trial.whip) state.trial.whip(P.pos, r);
+  }
+  // look: pitch with vertical speed, bank into turns, squash and stretch on a spring
+  const spd = P.vel.length(), cr = cruise(P);
+  P.pitch = lerp(P.pitch, clamp(Math.atan2(P.vel.y, Math.max(Math.abs(along), cr * 0.25)), -0.9, 0.9), 0.08);
+  P.roll = lerp(P.roll, -P.turnVel * 0.22 * clamp(spd / cr, 0.3, 1.2), 0.1);
+  P.sqv += (-P.sq * 140 - P.sqv * 11) * dt; P.sq += P.sqv * dt;
+  P.inv = Math.max(0, P.inv - dt); P.flash = Math.max(0, P.flash - dt * 3);
+  P.speed01 = clamp(spd / cr, 0, 1.6);
+}
+function collide(P, rad, isPlayer) {
+  const gy = groundY(P.pos.x, P.pos.z) + rad;
+  if (P.pos.y < gy) { P.pos.y = gy; if (P.vel.y < 0) { if (isPlayer && P.vel.y < -3) { P.sqv -= Math.min(8, -P.vel.y) * tune.squash; puff(P.pos, 3, rad * 0.4, rad, 1); } P.vel.y = -P.vel.y * tune.bounce; } }
+  const top = WORLD.surface - rad * 2; if (P.pos.y > top) { P.pos.y = top; if (P.vel.y > 0) P.vel.y = 0; }
+  const lim = WORLD.bound, d = Math.hypot(P.pos.x, P.pos.z);
+  if (Math.abs(P.pos.x) > lim) { P.pos.x = Math.sign(P.pos.x) * lim; P.vel.x *= -0.3; }
+  if (Math.abs(P.pos.z) > lim) { P.pos.z = Math.sign(P.pos.z) * lim; P.vel.z *= -0.3; }
+  for (const c of colliders) {
+    const dx = P.pos.x - c.p.x, dy = P.pos.y - c.p.y, dz = P.pos.z - c.p.z, rr = c.r + rad, d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < rr * rr && d2 > 1e-6) {
+      const dl = Math.sqrt(d2), n = V3(dx / dl, dy / dl, dz / dl); P.pos.addScaledVector(n, rr - dl);
+      const vn = P.vel.dot(n); if (vn < 0) { P.vel.addScaledVector(n, -vn * (1 + tune.bounce)); if (isPlayer && vn < -3) P.sqv -= Math.min(6, -vn) * 0.6 * tune.squash; }
+    }
+  }
+  for (const c of pillars) {
+    if (P.pos.y > c.top + rad) continue;
+    const dx = P.pos.x - c.x, dz = P.pos.z - c.z, rr = c.r + rad, d2 = dx * dx + dz * dz;
+    if (d2 < rr * rr && d2 > 1e-6) { const dl = Math.sqrt(d2), nx = dx / dl, nz = dz / dl; P.pos.x += nx * (rr - dl); P.pos.z += nz * (rr - dl); const vn = P.vel.x * nx + P.vel.z * nz; if (vn < 0) { P.vel.x -= vn * (1 + tune.bounce) * nx; P.vel.z -= vn * (1 + tune.bounce) * nz; } }
+  }
+}
+function hurt(from, amount = 1) {
+  const P = state.p; if (P.inv > 0 || state.fail > 0 || state.mode !== 'trial') return false;
+  P.hearts -= amount; P.inv = tune.invuln_time; P.flash = 1; state.hurt = 1; state.shake = 0.5; state.hits++;
+  const away = P.pos.clone().sub(from); away.y += 0.3; away.normalize();
+  P.vel.addScaledVector(away, tune.knockback * Math.pow(P.size, tune.speed_scale)); P.sqv -= 7 * tune.squash;
+  sfx.hit(); events.push('hurt');
+  if (P.hearts <= 0) failTrial('Out of hearts');
+  return true;
+}
+function failTrial(why) {
+  if (state.fail > 0) return;
+  state.fail = 2.4; state.failWhy = why; sfx.fail(); events.push('fail');
+}
+
+// ---- Camera ----------------------------------------------------------------------------------
+function solidAt(x, y, z) {
+  if (y < groundY(x, z) + 0.3) return true;
+  for (const c of colliders) { const dx = x - c.p.x, dy = y - c.p.y, dz = z - c.p.z; if (dx * dx + dy * dy + dz * dz < c.r * c.r) return true; }
+  for (const c of pillars) if (y < c.top && (x - c.x) ** 2 + (z - c.z) ** 2 < c.r * c.r) return true;
+  return false;
+}
+function stepCamera(dt, orbit) {
+  const P = state.p, C = state.cam; C.prev.copy(C.pos); C.prevLook.copy(C.look);
+  C.lookIdle += dt;
+  if (orbit !== undefined) { // title, growth: a slow circle
+    C.yaw += angDiff(C.yaw, orbit + Math.PI) * (1 - Math.exp(-2.5 * dt)); C.pitch += (-0.2 - C.pitch) * (1 - Math.exp(-2 * dt));
+    mouseDX = mouseDY = 0;
+  } else {
+    if (mouseDX || mouseDY) {
+      C.yaw -= mouseDX * tune.look_sens; C.pitch = clamp(C.pitch - mouseDY * tune.look_sens, -1.25, 0.95);
+      mouseDX = mouseDY = 0; C.lookIdle = 0;
+    }
+    // the mouse at rest: swing back behind the axolotl while it swims
+    const sp = P.vel.length() / Math.max(1e-3, cruise(P));
+    if (C.lookIdle > tune.cam_follow_delay && sp > 0.3) {
+      const d = angDiff(C.yaw, P.yaw);
+      if (Math.abs(d) < 2.6) C.yaw += d * (1 - Math.exp(-tune.cam_follow_rate * clamp(sp, 0.3, 1.2) * dt));
+      C.pitch += (-tune.cam_pitch - C.pitch) * (1 - Math.exp(-0.8 * dt));
+    }
+  }
+  const sp = P.vel.length() / Math.max(1e-3, cruise(P));
+  const want = tune.cam_dist * P.size * (1 + 0.12 * clamp(sp, 0, 2)) * (state.mode === 'boss' ? 1.35 : 1);
+  const target = P.pos.clone().add(V3(0, P.size * 0.45, 0));
+  C.look.lerp(target, 1 - Math.exp(-tune.cam_lag * 3 * dt));
+  if (C.look.distanceTo(target) > P.size * 4) C.look.copy(target);
+  // pull in rather than sit inside a rock, a pillar or the sea floor
+  const f = fwdOf(C.yaw, C.pitch); let dist = want;
+  for (let i = 1; i <= 8; i++) { const t = want * i / 8; if (solidAt(C.look.x - f.x * t, C.look.y - f.y * t, C.look.z - f.z * t)) { dist = Math.max(P.size * 0.8, t - want / 8); break; } }
+  C.dist += (dist - C.dist) * (1 - Math.exp(-(dist < C.dist ? 20 : 3.5) * dt));
+  C.pos.copy(C.look).addScaledVector(f, -C.dist);
+  C.pos.y = clamp(C.pos.y, groundY(C.pos.x, C.pos.z) + 0.4 * P.size, WORLD.surface - 0.6);
+}
+
+// ---- Trials ------------------------------------------------------------------------------------
+function startTrial(i) {
+  clearTrialObjs();
+  const P = state.p; P.hearts = i === 3 ? tune.t4_hearts : i === 4 ? tune.boss_hearts : tune.hearts; P.inv = 0;
+  state.mode = i === 4 ? 'boss' : 'trial'; state.fail = 0; state.timer = null;
+  state.trial = TRIALS[i](); state.trial.index = i;
+  state.trialStart = { pos: GATES[i].pos.clone(), yaw: GATES[i].yaw };
+  state.banner = { title: GATES[i].name, sub: GATES[i].goal, t: 4.5 };
+  events.push('trial' + (i + 1));
+}
+function restartTrial() {
+  const i = state.trial.index, P = state.p;
+  P.pos.copy(state.trialStart.pos); P.prev.copy(P.pos); P.vel.set(0, 0, 0); P.yaw = state.trialStart.yaw; P.turnVel = 0;
+  state.mode = i === 4 ? 'boss' : 'trial';
+  startTrial(i); snapCamera();
+}
+function completeTrial() {
+  const i = state.trial.index, P = state.p;
+  state.timer = null; state.mode = 'grow'; clearTrialObjs(); state.trial = null;
+  state.grow = { t: 0, from: P.size, to: i === 4 ? P.size * tune.final_growth : stageSize(i + 1), reward: GATES[i].reward, stage: i };
+  sfx.grow(); events.push('grow');
+}
+const TRIALS = [
+  // 1. The Bubble Run: rings through the reef, a current pushes you sideways in the middle
+  function bubbleRun() {
+    const g = GATES[0].pos, n = tune.t1_rings, rings = [];
+    for (let i = 0; i < n; i++) {
+      const z = g.z - 11 * (i + 1), x = g.x + Math.sin(i * 0.85) * 13 + (i > n / 2 ? -6 : 0);
+      const y = Math.max(groundY(x, z) + 3.5, g.y + Math.sin(i * 1.4) * 4);
+      const ring = addObj(makeBubbleRing(tune.t1_ring_r, false));
+      ring.position.set(x, y, z); rings.push({ pos: ring.position, obj: ring, done: false });
+    }
+    rings.forEach((r, i) => r.obj.lookAt(i + 1 < n ? rings[i + 1].pos : r.pos.clone().add(V3(0, 0, -1))));
+    const c0 = Math.floor(n * 0.35), c1 = Math.floor(n * 0.7), zA = rings[c0].pos.z + 6, zB = rings[c1].pos.z - 2;
+    const streaks = addObj(new T.LineSegments(new T.BufferGeometry().setAttribute('position', new T.BufferAttribute(new Float32Array(80 * 6), 3)),
+      new T.LineBasicMaterial({ color: 0xe6fbff, transparent: true, opacity: 0.55, blending: T.AdditiveBlending, depthWrite: false })));
+    streaks.frustumCulled = false;
+    const sd = []; for (let i = 0; i < 80; i++) sd.push({ x: (fxr() - 0.5) * 60, y: (fxr() - 0.5) * 16, z: lerp(zB, zA, fxr()), s: 0.6 + fxr() });
+    state.timer = tune.t1_time;
+    const tr = { next: 0, rings, count: () => `Rings ${tr.next}/${n}`,
+      current(P, dt) { if (P.pos.z < zA && P.pos.z > zB) P.vel.x += tune.t1_current * Math.pow(P.size, tune.speed_scale) * dt * 1.6; },
+      target: () => rings[Math.min(tr.next, n - 1)].pos,
+      step(dt) {
+        const P = state.p, r = rings[tr.next];
+        state.timer -= dt; if (state.timer <= 0) { state.timer = 0; failTrial('Out of time'); }
+        if (r && P.pos.distanceTo(r.pos) < tune.t1_ring_r * 1.05 + P.size * 0.2) {
+          r.done = true; tr.next++; state.timer += tune.t1_bonus; sfx.ring(tr.next); puff(r.pos, 14, 0.35, tune.t1_ring_r, 1.5); r.obj.visible = false; events.push('ring');
+          if (tr.next >= n) completeTrial();
+        }
+        rings.forEach((q, i) => { if (!q.done) { const on = i === tr.next; q.obj.children[0].material = on ? goldMat : bubbleMat; q.obj.rotation.z += dt * (on ? 1.2 : 0.3); q.obj.scale.setScalar(on ? 1 + Math.sin(state.t * 5) * 0.06 : 1); } });
+        const a = streaks.geometry.attributes.position, cx = g.x;
+        sd.forEach((s, i) => { s.x += dt * tune.t1_current * 3 * s.s; if (s.x > 30) s.x -= 60; const y = g.y + s.y; a.setXYZ(i * 2, cx + s.x, y, s.z); a.setXYZ(i * 2 + 1, cx + s.x + 1.6 * s.s, y, s.z); });
+        a.needsUpdate = true;
+      },
+    };
+    return tr;
+  },
+  // 2. The Kelp Watch: pearls in the kelp, lionfish sentries that see you, drifting jellies
+  function kelpWatch() {
+    const [kx, kz] = WORLD.kelp, pearls = [], sentries = [], jellies = [];
+    for (let i = 0; i < tune.t2_pearls; i++) {
+      const a = i / tune.t2_pearls * 6.283 + rng() * 0.6, d = 10 + rng() * 22, x = kx + Math.cos(a) * d, z = kz + Math.sin(a) * d;
+      const p = V3(x, groundY(x, z) + 1.6, z), g = new T.Group();
+      const pearl = new T.Mesh(new T.SphereGeometry(0.55, 24, 16), new T.MeshStandardMaterial({ color: 0xfff6f0, roughness: 0.15, emissive: 0xffe6f2, emissiveIntensity: 0.5 }));
+      g.add(pearl, glowSprite(0xfff0c8, 4.5, 0.8)); g.position.copy(p); addObj(g); pearls.push({ p, obj: g, got: false });
+    }
+    for (let i = 0; i < tune.t2_lionfish; i++) {
+      const c = pearls[i % pearls.length].p, f = makeFish('lionfish', 2.6, { ownMaterials: true });
+      const cone = new T.Mesh(new T.ConeGeometry(Math.tan(tune.t2_view_angle) * tune.t2_view, tune.t2_view, 24, 1, true),
+        new T.MeshBasicMaterial({ color: 0xffe07a, transparent: true, opacity: 0.12, blending: T.AdditiveBlending, depthWrite: false, side: T.DoubleSide }));
+      cone.geometry.translate(0, -tune.t2_view / 2, 0); cone.geometry.rotateX(-Math.PI / 2);
+      addObj(f.obj); addObj(cone);
+      sentries.push({ f, cone, c, a: rng() * 6.3, r: 6 + rng() * 4, w: (0.35 + rng() * 0.2) * (i % 2 ? 1 : -1), pos: c.clone(), dir: V3(0, 0, 1), alert: 0, charge: 0, cool: 0, h: 2 + rng() * 2 });
+    }
+    for (let i = 0; i < tune.t2_jellies; i++) {
+      const a = rng() * 6.283, d = Math.sqrt(rng()) * WORLD.kelpR, x = kx + Math.cos(a) * d, z = kz + Math.sin(a) * d;
+      jellies.push(makeJelly(V3(x, groundY(x, z) + 3 + rng() * 12, z), 1.6, false));
+    }
+    const tr = { pearls, count: () => `Pearls ${pearls.filter(p => p.got).length}/${pearls.length}`,
+      target: () => { const P = state.p, left = pearls.filter(p => !p.got); left.sort((a, b) => a.p.distanceTo(P.pos) - b.p.distanceTo(P.pos)); return left[0] ? left[0].p : P.pos; },
+      step(dt) {
+        const P = state.p;
+        pearls.forEach(q => { if (q.got) return; q.obj.children[0].position.y = Math.sin(state.t * 2 + q.p.x) * 0.25;
+          if (P.pos.distanceTo(q.p) < 1.2 + P.size * 0.5) { q.got = true; q.obj.visible = false; sfx.pearl(); puff(q.p, 12, 0.3, 1.5, 2); events.push('pearl');
+            if (pearls.every(p => p.got)) completeTrial(); } });
+        for (const s of sentries) {
+          s.f.mixer.update(dt);
+          const toP = P.pos.clone().sub(s.pos), dist = toP.length();
+          if (s.charge > 0) { s.charge -= dt; s.pos.addScaledVector(s.dir, tune.t2_charge * dt); playAnim(s.f, 'Attack');
+            if (dist < 1.3 + P.size * 0.4) { hurt(s.pos); s.charge = 0; s.cool = 2; } }
+          else if (s.cool > 0) { s.cool -= dt; const home = s.c.clone().add(V3(Math.cos(s.a) * s.r, s.h, Math.sin(s.a) * s.r)); const d = home.sub(s.pos); s.pos.addScaledVector(d, Math.min(1, dt * 1.5)); s.dir.lerp(d.normalize(), 0.1).normalize(); playAnim(s.f, 'Swimming_Normal'); }
+          else {
+            s.a += s.w * dt; const want = s.c.clone().add(V3(Math.cos(s.a) * s.r, s.h, Math.sin(s.a) * s.r));
+            const d = want.clone().sub(s.pos); s.pos.add(d.clone().multiplyScalar(Math.min(1, dt * 3)));
+            if (d.lengthSq() > 1e-4) s.dir.lerp(d.normalize(), 0.08).normalize();
+            const seen = dist < tune.t2_view && s.dir.angleTo(toP) < tune.t2_view_angle;
+            const mv = clamp(P.vel.length() / cruise(P), 0, 1.5);
+            s.alert = seen ? s.alert + dt * (0.25 + mv) / tune.t2_spot_time : Math.max(0, s.alert - dt * 0.6);
+            if (s.alert >= 1) { s.alert = 0; s.charge = 1.2; s.dir.copy(toP.normalize()); sfx.spot(); events.push('spotted'); }
+            playAnim(s.f, 'Swimming_Normal');
+          }
+          s.f.obj.position.copy(s.pos); faceAlong(s.f.obj, s.dir);
+          s.cone.position.copy(s.pos); s.cone.lookAt(s.pos.clone().add(s.dir)); s.cone.rotateY(Math.PI);
+          s.cone.material.color.setRGB(1, lerp(0.88, 0.2, Math.min(1, s.alert + (s.charge > 0 ? 1 : 0))), lerp(0.48, 0.2, s.alert)); s.cone.material.opacity = 0.1 + s.alert * 0.2;
+          tintFish(s.f, 0xff2020, s.charge > 0 ? 0.6 : s.alert * 0.4);
+        }
+        stepJellies(jellies, dt, 0);
+      },
+    };
+    return tr;
+  },
+  // 3. The Dark Trench: eggs at the bottom, rising glowing jellies, a clock, then back out
+  function darkTrench() {
+    const [cx, cz] = WORLD.trench, eggs = [], jellies = [];
+    for (let i = 0; i < tune.t3_eggs; i++) {
+      const a = i / tune.t3_eggs * 6.283 + rng(), d = 4 + rng() * 14, x = cx + Math.cos(a) * d, z = cz + Math.sin(a) * d, p = V3(x, groundY(x, z) + 1.4, z);
+      const g = new T.Group(), em = new T.MeshStandardMaterial({ color: 0xffeef8, transparent: true, opacity: 0.8, roughness: 0.1, emissive: 0xff9ec4, emissiveIntensity: 0.9 });
+      for (let k = 0; k < 7; k++) { const e = new T.Mesh(BUBBLE_GEO, em); e.scale.setScalar(0.35); e.position.set((k % 3 - 1) * 0.55, Math.floor(k / 3) * 0.5, ((k * 7) % 3 - 1) * 0.4); g.add(e);
+        const dot = new T.Mesh(BUBBLE_GEO, new T.MeshBasicMaterial({ color: 0x3a1020 })); dot.scale.setScalar(0.11); dot.position.copy(e.position).add(V3(0, 0, 0.26)); g.add(dot); }
+      g.add(glowSprite(0xff9ec4, 6, 0.9)); g.position.copy(p); addObj(g); eggs.push({ p, obj: g, got: false });
+    }
+    for (let i = 0; i < tune.t3_jellies; i++) {
+      const a = rng() * 6.283, d = Math.sqrt(rng()) * 26, x = cx + Math.cos(a) * d, z = cz + Math.sin(a) * d, gy = groundY(x, z);
+      const j = makeJelly(V3(x, lerp(gy + 2, -24, rng()), z), 2.2, true); j.floor = gy + 2; jellies.push(j);
+    }
+    state.timer = tune.t3_time;
+    const tr = { eggs, out: false, count: () => tr.out ? 'Swim out of the trench' : `Eggs ${eggs.filter(e => e.got).length}/${eggs.length}`,
+      target: () => { if (tr.out) return GATES[2].pos; const P = state.p, left = eggs.filter(e => !e.got); left.sort((a, b) => a.p.distanceTo(P.pos) - b.p.distanceTo(P.pos)); return left[0].p; },
+      step(dt) {
+        const P = state.p; state.timer -= dt; if (state.timer <= 0) { state.timer = 0; failTrial('Out of time'); }
+        eggs.forEach(q => { if (q.got) return; q.obj.rotation.y += dt * 0.4;
+          if (P.pos.distanceTo(q.p) < 1.6 + P.size * 0.5) { q.got = true; q.obj.visible = false; sfx.pearl(); puff(q.p, 14, 0.3, 1.5, 2); events.push('egg');
+            if (eggs.every(e => e.got)) { tr.out = true; state.banner = { title: 'All the eggs are safe', sub: 'Now swim back out to the gate', t: 3 }; } } });
+        if (tr.out && P.pos.distanceTo(GATES[2].pos) < 5 * P.size) completeTrial();
+        stepJellies(jellies, dt, tune.t3_rise);
+      },
+    };
+    return tr;
+  },
+  // 4. The Shark Chase: reach the grotto while sharks hunt you
+  function sharkChase() {
+    const g = GATES[3].pos, goal = V3(WORLD.grotto[0], groundY(...WORLD.grotto) + 6, WORLD.grotto[1]), sharks = [];
+    const away = g.clone().sub(goal).setY(0).normalize();
+    for (let i = 0; i < tune.t4_sharks; i++) {
+      const f = makeFish('shark_a', 11, { ownMaterials: true });
+      const pos = i === 0 ? goal.clone().lerp(g, 0.45).add(V3(20, 4, 0)) : g.clone().addScaledVector(away, 45 + i * 8).add(V3((i - 1.5) * 14, 3, 0));
+      addObj(f.obj); sharks.push({ f, pos, yaw: Math.atan2(-away.x, -away.z), pitch: 0, stun: 0, cool: 1.5 + i, spin: 0 });
+    }
+    const marker = addObj(makeBubbleRing(5.5, true, 34)); marker.position.copy(goal);
+    const tr = { sharks, count: () => `Grotto ${Math.round(state.p.pos.distanceTo(goal))} m`, target: () => goal,
+      whip(p, r) { for (const s of sharks) if (s.pos.distanceTo(p) < r + 4) { s.stun = tune.t4_stun; s.spin = 1; tintFish(s.f, 0x88ffff, 0.8); puff(s.pos, 10, 0.5, 3, 1); events.push('stun'); } },
+      step(dt) {
+        const P = state.p, cr = cruise(P);
+        if (P.pos.distanceTo(goal) < 7 + P.size) { completeTrial(); return; }
+        for (const s of sharks) {
+          s.f.mixer.update(dt * (s.stun > 0 ? 0.3 : 1.3));
+          const toP = P.pos.clone().addScaledVector(P.vel, 0.35).sub(s.pos), dist = s.pos.distanceTo(P.pos);
+          let speed = tune.t4_shark_speed * cr;
+          if (s.stun > 0) { s.stun -= dt; s.spin += dt * 4; speed = 1; if (s.stun <= 0) tintFish(s.f, 0x000000, 0); }
+          else if (s.cool > 0) { s.cool -= dt; const yawAway = Math.atan2(-toP.x, -toP.z); s.yaw += clamp(angDiff(s.yaw, yawAway), -1, 1) * tune.t4_shark_turn * dt; speed *= 0.7; }
+          else {
+            const wantYaw = Math.atan2(toP.x, toP.z), wantPitch = Math.atan2(toP.y, Math.hypot(toP.x, toP.z));
+            s.yaw += clamp(angDiff(s.yaw, wantYaw), -1, 1) * tune.t4_shark_turn * dt;
+            s.pitch = lerp(s.pitch, clamp(wantPitch, -0.6, 0.6), dt * 1.5);
+            if (dist < 5 + P.size * 0.4) { if (hurt(s.pos)) { sfx.bite(); s.cool = 2; } }
+            if (dist > 120) speed *= 1.6; // never left far behind
+          }
+          const f = fwdOf(s.yaw, s.pitch), body = { pos: s.pos, vel: f.clone().multiplyScalar(speed) };
+          s.pos.addScaledVector(body.vel, dt); collide(body, 2.2, false);
+          s.f.obj.position.copy(s.pos); s.f.obj.rotation.set(-s.pitch, s.yaw, s.stun > 0 ? s.spin : 0, 'YXZ');
+        }
+      },
+    };
+    return tr;
+  },
+  // 5. The Goblin Shark: circles, warns, charges. A charge into a pillar dazes it.
+  function goblinShark() {
+    const [ax, az] = WORLD.arena, center = V3(ax, groundY(ax, az) + 14, az);
+    const f = makeFish('goblinshark', tune.boss_len, { ownMaterials: true }); addObj(f.obj);
+    const shadow = addObj(new T.Mesh(new T.PlaneGeometry(1, 1), new T.MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false }))); shadow.rotation.x = -Math.PI / 2;
+    const B = { f, pos: center.clone().add(V3(0, -10, 0)), yaw: 0, pitch: 0, roll: 0, mode: 'intro', t: 0, hp: tune.boss_hp, dir: V3(0, 0, 1), ang: 0, minions: [], halfDone: false, flash: 0 };
+    sfx.roar(); state.shake = 1.2;
+    const head = () => B.pos.clone().addScaledVector(fwdOf(B.yaw, B.pitch), tune.boss_len * 0.42);
+    const tail = () => B.pos.clone().addScaledVector(fwdOf(B.yaw, B.pitch), -tune.boss_len * 0.42);
+    const rad = tune.boss_len * 0.11;
+    const tr = { boss: B, count: () => '', target: () => B.mode === 'stun' ? B.pos : center,
+      whip(p, r) {
+        B.minions.forEach(m => { if (!m.dead && m.pos.distanceTo(p) < r + 1.5) { m.dead = true; m.f.obj.visible = false; puff(m.pos, 12, 0.4, 2, 2); sfx.pop(); } });
+        if (segDist(p, head(), tail()) < r + rad) {
+          if (B.mode === 'stun' && state.ab.shock) {
+            B.hp--; B.flash = 1; state.shake = 0.6; sfx.roar(); drawArcs(B.pos, rad * 3, true); events.push('bosshit');
+            if (B.hp <= 0) { B.mode = 'dead'; B.t = 0; playAnim(f, 'Death', 0.2); events.push('bossdown'); }
+            else { B.mode = 'recover'; B.t = 0; }
+            if (!B.halfDone && B.hp <= tune.boss_hp / 2 && B.hp > 0) { B.halfDone = true; spawnMinions(); }
+          } else if (B.mode !== 'dead') { state.banner = { title: 'It shrugs it off', sub: 'Make it charge into a pillar first', t: 2 }; }
+        }
+      },
+      step(dt) {
+        const P = state.p; B.t += dt; B.flash = Math.max(0, B.flash - dt * 2);
+        f.mixer.update(dt * (B.mode === 'charge' ? 1.8 : 1));
+        const phase2 = B.hp <= tune.boss_hp / 2, circleT = tune.boss_circle * (phase2 ? 0.6 : 1), chargeV = tune.boss_charge * (phase2 ? 1.2 : 1);
+        if (B.mode === 'intro') { B.pos.y = lerp(B.pos.y, center.y, dt * 0.8); B.yaw += dt * 0.4; playAnim(f, 'Swimming_Normal'); if (B.t > 3) { B.mode = 'circle'; B.t = 0; } }
+        else if (B.mode === 'circle') {
+          B.ang += dt * (phase2 ? 0.42 : 0.3); const want = center.clone().add(V3(Math.cos(B.ang) * 30, Math.sin(B.ang * 2) * 4 + (P.pos.y - center.y) * 0.5, Math.sin(B.ang) * 30));
+          const d = want.clone().sub(B.pos); B.pos.addScaledVector(d, Math.min(1, dt * 1.2));
+          if (d.lengthSq() > 0.01) { B.yaw += clamp(angDiff(B.yaw, Math.atan2(d.x, d.z)), -1, 1) * dt * 2.5; }
+          playAnim(f, 'Swimming_Normal'); if (B.t > circleT) { B.mode = 'windup'; B.t = 0; sfx.roar(); }
+        } else if (B.mode === 'windup') {
+          const toP = P.pos.clone().sub(B.pos); B.yaw += clamp(angDiff(B.yaw, Math.atan2(toP.x, toP.z)), -1, 1) * dt * 4;
+          B.pitch = lerp(B.pitch, clamp(Math.atan2(toP.y, Math.hypot(toP.x, toP.z)), -0.5, 0.5), dt * 3);
+          B.pos.addScaledVector(fwdOf(B.yaw, B.pitch), -dt * 3); playAnim(f, 'Attack');
+          if (B.t > tune.boss_windup) { B.mode = 'charge'; B.t = 0; B.dir = fwdOf(B.yaw, B.pitch); }
+        } else if (B.mode === 'charge') {
+          B.pos.addScaledVector(B.dir, chargeV * dt); playAnim(f, 'Swimming_Fast');
+          const h = head();
+          for (const c of pillars) if (Math.hypot(h.x - c.x, h.z - c.z) < c.r + rad && h.y < c.top) {
+            B.mode = 'stun'; B.t = 0; sfx.thud(); state.shake = 1.4; puff(h, 24, 0.8, 5, 2); events.push('pillar');
+            state.banner = { title: 'It is dazed!', sub: 'Swim close and press X', t: 2.2 }; break;
+          }
+          if (B.mode === 'charge' && (B.t > 2.4 || Math.hypot(B.pos.x - ax, B.pos.z - az) > WORLD.arenaR + 10)) { B.mode = 'recover'; B.t = 0; }
+          if (B.mode === 'charge' && segDist(P.pos, h, B.pos) < rad + P.size * 0.4) hurt(B.pos);
+        } else if (B.mode === 'stun') {
+          B.roll = lerp(B.roll, 2.6, dt * 3); B.pos.y -= dt * 1.5; playAnim(f, 'Swimming_Normal');
+          if (B.t > tune.boss_stun) { B.mode = 'recover'; B.t = 0; }
+        } else if (B.mode === 'recover') {
+          B.roll = lerp(B.roll, 0, dt * 3); B.pitch = lerp(B.pitch, 0, dt * 2);
+          const d = center.clone().sub(B.pos); B.pos.addScaledVector(d, Math.min(1, dt * 0.6));
+          B.yaw += clamp(angDiff(B.yaw, Math.atan2(d.x, d.z)), -1, 1) * dt * 2;
+          if (B.t > 1.6) { B.mode = 'circle'; B.t = 0; B.ang = Math.atan2(B.pos.z - az, B.pos.x - ax); }
+        } else if (B.mode === 'dead') {
+          B.roll = lerp(B.roll, Math.PI, dt * 1.5); B.pos.y -= dt * 4;
+          if (B.t > 3.2) { tr.won = true; completeTrial(); return; }
+        }
+        if (B.mode !== 'dead' && B.mode !== 'charge') { const d = segDist(P.pos, head(), tail()); if (d < rad + P.size * 0.3) { const n = P.pos.clone().sub(B.pos).normalize(); P.pos.addScaledVector(n, rad + P.size * 0.3 - d); } }
+        f.obj.position.copy(B.pos); f.obj.rotation.set(-B.pitch, B.yaw, B.roll, 'YXZ');
+        tintFish(f, B.flash > 0 ? 0xfff27a : B.mode === 'windup' ? 0xff1030 : 0x000000, B.flash > 0 ? B.flash * 1.2 : B.mode === 'windup' ? 0.25 + 0.25 * Math.sin(B.t * 20) : 0);
+        shadow.position.set(B.pos.x, groundY(B.pos.x, B.pos.z) + 0.15, B.pos.z); shadow.scale.setScalar(tune.boss_len * 0.9); shadow.material.opacity = clamp(1 - (B.pos.y - groundY(B.pos.x, B.pos.z)) / 60, 0, 1) * 0.8;
+        for (const m of B.minions) {
+          if (m.dead) continue; m.f.mixer.update(dt);
+          const toP = P.pos.clone().sub(m.pos); const d = toP.length(); m.pos.addScaledVector(toP.normalize(), Math.min(d, cruise(P) * 0.55 * dt));
+          faceAlong(m.f.obj, toP); m.f.obj.position.copy(m.pos); playAnim(m.f, d < 8 ? 'Attack' : 'Swimming_Normal');
+          if (d < 1.6 + P.size * 0.4) hurt(m.pos);
+        }
+        if (B.mode !== 'stun') drawArcs(B.pos, 1, false);
+      },
+    };
+    function spawnMinions() {
+      for (let i = 0; i < tune.boss_minions; i++) { const mf = makeFish('puffer', 2.2); const a = i / tune.boss_minions * 6.283; addObj(mf.obj); B.minions.push({ f: mf, pos: center.clone().add(V3(Math.cos(a) * 30, 6, Math.sin(a) * 30)), dead: false }); }
+      state.banner = { title: 'It calls for help!', sub: 'Whip the pufferfish away', t: 2.5 };
+    }
+    return tr;
+  },
+];
+// jellyfish: a bell that pulses as it drifts; touching one stings
+const JELLY_MATS = {};
+function makeJelly(pos, size, glow) {
+  const key = glow ? 'g' : 'n';
+  if (!JELLY_MATS[key]) JELLY_MATS[key] = LIB.jelly.map(p => { const m = p.mat.clone(); m.transparent = true; m.opacity = 0.82; m.metalness = 0; m.emissive = new T.Color(glow ? 0x66d9ff : 0x6a3fa0); m.emissiveIntensity = glow ? 1.1 : 0.35; return m; });
+  const g = new T.Group(); LIB.jelly.forEach((p, i) => g.add(new T.Mesh(p.geo, JELLY_MATS[key][i])));
+  if (glow) g.add(glowSprite(0x66d9ff, 2.4, 0.6));
+  g.scale.setScalar(size); g.position.copy(pos); addObj(g);
+  return { obj: g, pos: pos.clone(), size, ph: rng() * 6.3, home: pos.clone() };
+}
+function stepJellies(list, dt, rise) {
+  const P = state.p;
+  for (const j of list) {
+    j.ph += dt * 2.2; const pulse = Math.sin(j.ph);
+    if (rise) { j.pos.y += dt * rise * (0.6 + 0.4 * Math.max(0, pulse)); if (j.pos.y > -22) j.pos.y = j.floor; }
+    else j.pos.y = j.home.y + Math.sin(j.ph * 0.3) * 1.5;
+    j.pos.x = j.home.x + Math.sin(j.ph * 0.17) * 2; j.pos.z = j.home.z + Math.cos(j.ph * 0.13) * 2;
+    j.obj.position.copy(j.pos); j.obj.scale.set(j.size * (1 - pulse * 0.08), j.size * (1 + pulse * 0.12), j.size * (1 - pulse * 0.08));
+    if (j.pos.distanceTo(P.pos) < j.size * 0.6 + P.size * 0.3) hurt(j.pos);
+  }
+}
+
+// ---- Play: one step of the whole game ------------------------------------------------------------
+function stepPlay(dt) {
+  state.t += dt; U.time.value = state.t;
+  const P = state.p;
+  state.shake = Math.max(0, state.shake - dt * 1.6); state.hurt = Math.max(0, state.hurt - dt * 1.5); state.fovKick = Math.max(0, state.fovKick - dt * 2.5);
+  if (state.banner) { state.banner.t -= dt; if (state.banner.t <= 0) state.banner = null; }
+  if (state.mode === 'grow') {
+    const G = state.grow; G.t += dt; const k = clamp(G.t / tune.grow_time, 0, 1);
+    P.size = lerp(G.from, G.to, easeOutElastic(k));
+    const lk = clamp((k - 0.1) / 0.6, 0, 1); applyLook(player3, lookAt(G.stage), lookAt(G.stage + 1), lk * lk * (3 - 2 * lk)); P.vel.multiplyScalar(Math.exp(-3 * dt)); P.prev.copy(P.pos); P.pos.addScaledVector(P.vel, dt);
+    P.pos.y = Math.max(P.pos.y, groundY(P.pos.x, P.pos.z) + P.size * 0.6); P.yaw += dt * 2.4 * (1 - k); P.stroke += dt * 8;
+    if (fxr() < 0.5) puff(P.pos, 1, P.size * 0.08, P.size, 1.5);
+    if (k >= 1) {
+      const r = G.reward; if (r !== 'final') state.ab[r] = true;
+      state.stage = G.stage + 1; state.grow = null; P.sq = 0;
+      if (r === 'final') { state.mode = 'end'; state.gained = 'You became the Great Axolotl'; sfx.win(); releaseMouse(); scene = 'results'; events.push('win'); return; }
+      state.mode = 'go'; const [t1, t2] = REWARD_TEXT[r]; state.banner = { title: t1, sub: t2 + ` · Next: ${GATES[state.stage].name}`, t: 5 };
+    }
+    stepCamera(dt, P.yaw + Math.PI * 0.6);
+  } else {
+    if (state.fail > 0) { state.fail -= dt; if (state.fail <= 0) restartTrial(); }
+    stepPlayer(dt, state.fail <= 0);
+    if (state.mode === 'go') {
+      const g = GATES[state.stage];
+      if (P.pos.distanceTo(g.pos) < 3.4 * stageSize(state.stage) + P.size) startTrial(state.stage);
+    } else if ((state.mode === 'trial' || state.mode === 'boss') && state.trial && state.fail <= 0) {
+      if (pressed('KeyR')) { restartTrial(); return; }
+      state.trial.step(dt);
+    }
+    stepCamera(dt);
+  }
+  // reef fish: circle home, scatter from an axolotl bigger than them
+  for (const f of ambient) {
+    f.mixer.update(dt); f.prev.copy(f.pos); f.ph += f.w * dt;
+    const want = f.home.clone().add(V3(Math.cos(f.ph) * f.r, Math.sin(f.ph * 1.7) * 1.5, Math.sin(f.ph) * f.r));
+    const away = f.pos.clone().sub(P.pos), d = away.length();
+    if (P.size > f.len * 0.9 && d < P.size * 3.5) f.flee.addScaledVector(away.normalize(), dt * 12);
+    f.flee.multiplyScalar(Math.exp(-1.2 * dt));
+    f.pos.lerp(want.add(f.flee), Math.min(1, dt * 2)); f.pos.y = Math.max(f.pos.y, groundY(f.pos.x, f.pos.z) + 1);
+    const v = f.pos.clone().sub(f.prev); if (v.lengthSq() > 1e-8) faceAlong(f.obj, v);
+    f.obj.position.copy(f.pos); playAnim(f, f.flee.length() > 1.5 ? 'Swimming_Fast' : 'Swimming_Normal');
+  }
+  stepFx(dt);
+}
+
+// ---- Drawing --------------------------------------------------------------------------------------
+function render3D(alpha) {
+  const P = state.p, C = state.cam;
+  const pos = P.prev.clone().lerp(P.pos, alpha);
+  // the axolotl
+  const sq = clamp(P.sq * 0.06, -0.35, 0.35);
+  player3.root.position.copy(pos); player3.root.rotation.set(-P.pitch, P.yaw, P.roll, 'YXZ');
+  player3.body.scale.set(P.size * (1 - sq * 0.5), P.size * (1 - sq * 0.5), P.size * (1 + sq));
+  if (P.whipT > 0) player3.body.rotation.y = (1 - P.whipT / 0.4) * Math.PI * 2; else player3.body.rotation.y = 0;
+  animateAxolotl(player3, P.stroke, clamp(P.speed01 || 0, 0, 1), P.turnVel, state.t);
+  player3.u.uFlash.value = P.inv > 0 ? (Math.sin(state.t * 30) > 0 ? 0.5 : 0) * Math.min(1, P.inv) : 0;
+  player3.u.uGlow.value = state.ab.glow ? 0.35 + (state.grow ? 0.8 : 0) : (state.grow ? 0.9 : 0);
+  player3.root.visible = !(P.inv > 0 && Math.sin(state.t * 30) > 0.6);
+  shadowMesh.position.set(pos.x, groundY(pos.x, pos.z) + 0.06, pos.z);
+  const hgt = pos.y - groundY(pos.x, pos.z); shadowMesh.scale.setScalar(P.size * (1.1 + hgt * 0.05)); shadowMesh.material.opacity = clamp(1 - hgt / (12 * P.size), 0, 1) * 0.7;
+  // camera
+  const cp = C.prev.clone().lerp(C.pos, alpha), cl = C.prevLook.clone().lerp(C.look, alpha);
+  if (state.shake > 0) { const s = state.shake * 0.35 * P.size; cp.x += Math.sin(state.t * 53) * s; cp.y += Math.sin(state.t * 61 + 1) * s; }
+  camera.position.copy(cp); camera.lookAt(cl);
+  camera.fov = tune.fov + state.fovKick * 9; camera.near = 0.04 * P.size; camera.updateProjectionMatrix();
+  // light falls away with depth; the glow ability carries its own
+  const depth = smooth(-12, -105, cp.y);
+  const deepCol = SHALLOW.clone().lerp(DEEP, depth);
+  scene3.fog.color.copy(deepCol); scene3.background.copy(deepCol);
+  scene3.fog.density = lerp(0.0105, 0.03, depth) / Math.pow(P.size, 0.25);
+  hemi.intensity = lerp(1.6, 0.1, depth); sun.intensity = lerp(2.4, 0.0, depth); U.caust.value = 1 - depth;
+  glowLight.intensity = state.ab.glow ? lerp(2, 60, depth) * P.size : 0; glowLight.distance = tune.glow_range * Math.pow(P.size, 0.5);
+  glowLight.position.copy(pos).add(V3(0, P.size * 0.8, 0));
+  for (const r of rays) { const d = r.userData; const x = cp.x + ((d.ox - cp.x) % 140 + 140) % 140 - 70, z = cp.z + ((d.oz - cp.z) % 140 + 140) % 140 - 70;
+    r.position.set(x, WORLD.surface, z); r.scale.set(d.w, d.h, 1); r.rotation.set(0, Math.atan2(cp.x - x, cp.z - z), 0.25); r.material.opacity = (0.1 + 0.07 * Math.sin(state.t * 0.5 + d.ph)) * (1 - depth); }
+  snow.material.uniforms.uCam.value.copy(cp);
+  surfaceMesh.material.map.offset.set(state.t * 0.004, state.t * 0.0025);
+  // gates: only the next one shines
+  gateObjs.forEach((g, i) => { const on = state.mode === 'go' && i === state.stage; g.ring.visible = on || (i === 2 && state.trial && state.trial.index === 2 && state.trial.out);
+    g.beam.visible = on; g.ring.rotation.z = state.t * 0.4; g.beam.material.opacity = 0.3 + 0.1 * Math.sin(state.t * 2); });
+  renderer.render(scene3, camera);
+}
+function heart(x, y, s, fill) {
+  ctx.beginPath(); ctx.moveTo(x, y + s * 0.3);
+  ctx.bezierCurveTo(x, y, x - s * 0.5, y, x - s * 0.5, y + s * 0.3); ctx.bezierCurveTo(x - s * 0.5, y + s * 0.6, x, y + s * 0.75, x, y + s);
+  ctx.bezierCurveTo(x, y + s * 0.75, x + s * 0.5, y + s * 0.6, x + s * 0.5, y + s * 0.3); ctx.bezierCurveTo(x + s * 0.5, y, x, y, x, y + s * 0.3);
+  ctx.fillStyle = fill ? '#ff6f97' : 'rgba(30,40,50,0.55)'; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = '#ffe3ec'; ctx.stroke();
+}
+function panel(x, y, w, h) { ctx.fillStyle = 'rgba(3,28,40,0.5)'; ctx.beginPath(); ctx.roundRect(x, y, w, h, 12); ctx.fill(); }
+function abilityIcon(x, y, kind, on, cd, key) {
+  ctx.save(); ctx.translate(x, y);
+  ctx.fillStyle = on ? 'rgba(255,180,205,0.22)' : 'rgba(20,30,40,0.55)'; ctx.beginPath(); ctx.arc(0, 0, 27, 0, 7); ctx.fill();
+  ctx.lineWidth = 3; ctx.strokeStyle = on ? '#ffe3ec' : 'rgba(255,255,255,0.25)'; ctx.stroke();
+  ctx.strokeStyle = on ? '#ffffff' : 'rgba(255,255,255,0.3)'; ctx.fillStyle = ctx.strokeStyle; ctx.lineWidth = 3.5; ctx.lineCap = 'round';
+  if (kind === 'dash') { for (const o of [-8, 2]) { ctx.beginPath(); ctx.moveTo(o, -11); ctx.lineTo(o + 10, 0); ctx.lineTo(o, 11); ctx.stroke(); } }
+  if (kind === 'whip') { ctx.beginPath(); ctx.arc(0, 0, 13, -2.6, 1.6); ctx.stroke(); ctx.beginPath(); ctx.moveTo(-13 * Math.cos(2.6) * -1 - 10, -7); ctx.lineTo(-11, -12); ctx.lineTo(-5, -9); ctx.stroke(); }
+  if (kind === 'glow') { ctx.beginPath(); ctx.arc(0, 0, 7, 0, 7); ctx.fill(); for (let i = 0; i < 8; i++) { const a = i * 0.785; ctx.beginPath(); ctx.moveTo(Math.cos(a) * 11, Math.sin(a) * 11); ctx.lineTo(Math.cos(a) * 17, Math.sin(a) * 17); ctx.stroke(); } }
+  if (kind === 'shock') { ctx.beginPath(); ctx.moveTo(3, -15); ctx.lineTo(-6, 2); ctx.lineTo(2, 2); ctx.lineTo(-3, 15); ctx.lineTo(8, -3); ctx.lineTo(0, -3); ctx.closePath(); ctx.fill(); }
+  if (on && cd > 0) { ctx.fillStyle = 'rgba(0,10,20,0.6)'; ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, 27, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * cd); ctx.fill(); }
+  ctx.restore();
+  text(on ? key : 'locked', x, y + 42, 15, on ? '#ffffff' : 'rgba(255,255,255,0.55)');
+}
+function marker(p, label) {
+  const v = p.clone().project(camera); let x = (v.x + 1) / 2 * W, y = (1 - v.y) / 2 * H;
+  const behind = v.z > 1, off = behind || x < 40 || x > W - 40 || y < 70 || y > H - 110;
+  if (behind) { x = W - x; y = H - y; }
+  if (off) {
+    const cx = W / 2, cy = H / 2; let dx = x - cx, dy = y - cy; if (behind && Math.abs(dy) < 1) dy = 1;
+    const k = Math.min((W / 2 - 50) / Math.abs(dx || 1e-3), (H / 2 - 90) / Math.abs(dy || 1e-3)); x = cx + dx * k; y = cy + dy * k;
+    const a = Math.atan2(dy, dx); ctx.save(); ctx.translate(x, y); ctx.rotate(a);
+    ctx.fillStyle = '#ffd36b'; ctx.beginPath(); ctx.moveTo(18, 0); ctx.lineTo(-10, -12); ctx.lineTo(-4, 0); ctx.lineTo(-10, 12); ctx.closePath(); ctx.fill(); ctx.restore();
+  } else {
+    const s = 10 + Math.sin(state.t * 5) * 2; ctx.save(); ctx.translate(x, y); ctx.rotate(Math.PI / 4); ctx.strokeStyle = '#ffd36b'; ctx.lineWidth = 3; ctx.strokeRect(-s, -s, s * 2, s * 2); ctx.restore();
+    text(label, x, y + 28, 16, '#ffe9b0');
+  }
+}
+function drawHUD() {
+  const P = state.p;
+  if (state.hurt > 0) { const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, H * 0.85); g.addColorStop(0, 'rgba(255,0,40,0)'); g.addColorStop(1, `rgba(255,30,60,${state.hurt * 0.45})`); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); }
+  // who you are
+  panel(16, 14, 250, 84);
+  const maxH = state.mode === 'boss' ? tune.boss_hearts : state.trial && state.trial.index === 3 ? tune.t4_hearts : tune.hearts;
+  if (state.mode === 'trial' || state.mode === 'boss') for (let i = 0; i < maxH; i++) heart(42 + i * 32, 26, 24, i < P.hearts);
+  else text('Exploring', 30, 40, 18, '#cdeff8', 'left');
+  text(STAGE_NAMES[Math.min(state.stage, 5)], 30, 74, 20, '#ffd7e3', 'left', 'bold');
+  text(`${(P.size / tune.size_1).toFixed(1)}× size`, 252, 74, 16, '#cdeff8', 'right');
+  // what to do
+  let obj = '', tgt = null, lbl = '';
+  if (state.mode === 'go') { obj = `Swim to ${GATES[state.stage].name}`; tgt = GATES[state.stage].pos; lbl = 'gate'; }
+  else if (state.trial) { obj = state.trial.count(); tgt = state.trial.target(); lbl = state.mode === 'boss' ? '' : 'here'; }
+  if (obj) { panel(W / 2 - 260, 14, 520, 44); text(obj, W / 2, 36, 21, '#ffffff', 'center', 'bold'); }
+  if (state.timer != null) { panel(W - 156, 14, 140, 52); text(`${Math.ceil(state.timer)}s`, W - 86, 40, 30, state.timer < 8 ? '#ff8fa8' : '#ffffff', 'center', 'bold'); }
+  if (state.mode === 'boss' && state.trial) {
+    const B = state.trial.boss; panel(W / 2 - 260, 64, 520, 34); text('GOBLIN SHARK', W / 2 - 245, 81, 15, '#ffd0d0', 'left', 'bold');
+    ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(W / 2 - 120, 73, 365, 16); ctx.fillStyle = '#ff5872'; ctx.fillRect(W / 2 - 120, 73, 365 * Math.max(0, B.hp) / tune.boss_hp, 16);
+  }
+  if (tgt && state.mode !== 'grow' && state.fail <= 0) marker(tgt, lbl);
+  // abilities
+  if (state.mode !== 'grow') {
+    panel(W / 2 - 170, H - 92, 340, 84);
+    abilityIcon(W / 2 - 112, H - 62, 'dash', state.ab.dash, P.dashCd / tune.dash_cooldown, 'Space');
+    abilityIcon(W / 2 - 37, H - 62, 'glow', state.ab.glow, 0, 'Glow');
+    abilityIcon(W / 2 + 38, H - 62, 'whip', state.ab.whip, P.whipCd / tune.whip_cooldown, 'X');
+    abilityIcon(W / 2 + 113, H - 62, 'shock', state.ab.shock, 0, 'Shock');
+  }
+  if (state.banner) {
+    const a = clamp(state.banner.t * 2, 0, 1); ctx.globalAlpha = a;
+    panel(W / 2 - 330, H * 0.2 - 10, 660, 86);
+    text(state.banner.title, W / 2, H * 0.2 + 16, 34, '#ffe3ec', 'center', 'bold'); text(state.banner.sub, W / 2, H * 0.2 + 54, 18, '#d8f6ff');
+    ctx.globalAlpha = 1;
+  }
+  if (state.mode === 'grow') { const k = state.grow.t / tune.grow_time; text('Growing…', W / 2, H * 0.8, 30, `rgba(255,227,236,${Math.sin(k * Math.PI)})`, 'center', 'bold'); }
+  if (state.fail > 0) { ctx.fillStyle = 'rgba(40,0,15,0.45)'; ctx.fillRect(0, 0, W, H); text('Trial failed', W / 2, H / 2 - 22, 48, '#ffd0dc', 'center', 'bold'); text(`${state.failWhy}. Back to the start of the trial…`, W / 2, H / 2 + 28, 20, '#ffffff'); }
+}
+
+// ---- Figures: every creature side by side, with its name (?scene=figures) ---------------------
+const FIG_LIST = [...LOOKS.map((l, i) => ['axolotl' + i, l.name]), ['clownfish', 'Clownfish'], ['bluetang', 'Blue tang'], ['yellowtang', 'Yellow tang'],
+  ['puffer', 'Pufferfish'], ['lionfish', 'Lionfish sentry'], ['jelly', 'Jellyfish'], ['shark_a', 'Shark'], ['goblinshark', 'Goblin Shark (boss)']];
+function buildFigures() {
+  figScene = new T.Scene(); figScene.background = new T.Color(0x16627c); figScene.fog = new T.Fog(0x16627c, 60, 120);
+  figScene.add(new T.HemisphereLight(0xc8f4ff, 0x203038, 1.8)); const d = new T.DirectionalLight(0xffffff, 2); d.position.set(5, 10, 8); figScene.add(d);
+  figCam = new T.PerspectiveCamera(38, W / H, 0.1, 200);
+  FIG_LIST.forEach(([k], i) => {
+    let o, mixer = null;
+    if (k.startsWith('axolotl')) { const st = Number(k.slice(7)), ax = makeAxolotl(); applyLook(ax, LOOKS[st], LOOKS[st], 0); o = ax.root; ax.body.scale.setScalar(0.7 + st * 0.12); figures.push({ o, ax }); }
+    else if (k === 'jelly') { o = new T.Group(); LIB.jelly.forEach(p => o.add(new T.Mesh(p.geo, p.mat))); figures.push({ o }); }
+    else { const f = makeFish(k, 1); o = f.obj; mixer = f.mixer; figures.push({ o, mixer }); }
+    const top = i < LOOKS.length, col = top ? i - (LOOKS.length - 1) / 2 : (i - LOOKS.length) - 3.5;
+    o.scale.multiplyScalar(top ? 2.6 : 1.9); o.position.set(col * (top ? 3.9 : 2.75), top ? 2.6 : -2.6, 0); o.rotation.y = Math.PI / 2; o.rotation.x = top ? 0.35 : 0; figScene.add(o);
+  });
+  figCam.position.set(0, 1.5, 21); figCam.lookAt(0, 0, 0);
+  const z = params.get('fig'); // ?fig=<n>: a close look at one figure from above and in front
+  if (z !== null) { const o = figures[Number(z)].o; o.rotation.y = 0.5; figCam.position.copy(o.position).add(V3(1.8, 2.6, 4.2)); figCam.lookAt(o.position); }
+}
+
+// ---- Scenes ---------------------------------------------------------------------------------------
+function startGame() { reset(); scene = 'play'; events.push('start'); }
+const scenes = {
+  figures: {
+    update(dt) { state.t += dt; U.time.value = state.t; if (ready) figures.forEach(f => { if (f.mixer) f.mixer.update(dt); if (f.ax) animateAxolotl(f.ax, state.t * 6, 0.5, 0, state.t); }); },
+    draw() {
+      ctx.clearRect(0, 0, W, H);
+      if (!ready) { text(loadError ? 'Could not load the models: ' + loadError : 'Loading the ocean…', W / 2, H / 2, 24, '#fff'); return; }
+      renderer.render(figScene, figCam);
+      FIG_LIST.forEach(([, name], i) => { const p = figures[i].o.position.clone().add(V3(0, -1.7, 0)).project(figCam); text(name, (p.x + 1) / 2 * W, (1 - p.y) / 2 * H, 17, '#ffffff', 'center', 'bold'); });
+    },
+  },
+  title: {
+    update(dt) {
+      if (pressed('Enter') || pressed('Space')) { if (ready) startGame(); else startQueued = true; return; }
+      if (!ready) return;
+      state.t += dt; U.time.value = state.t; const P = state.p; P.stroke += dt * 5; P.prev.copy(P.pos);
+      stepCamera(dt, state.t * 0.18 + 2.2); stepFx(dt);
+      for (const f of ambient) f.mixer.update(dt);
+    },
+    draw() {
+      ctx.clearRect(0, 0, W, H);
+      if (ready) render3D(ALPHA); else { ctx.fillStyle = '#0b4a60'; ctx.fillRect(0, 0, W, H); }
+      const g = ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, 'rgba(2,20,30,0.55)'); g.addColorStop(0.45, 'rgba(2,20,30,0.05)'); g.addColorStop(1, 'rgba(2,20,30,0.7)'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+      text(TITLE, W / 2, 112, 84, '#ffd7e3', 'center', 'bold');
+      text('Grow from a tiny hatchling into the Great Axolotl', W / 2, 172, 22, '#d8f6ff');
+      CONTROLS.forEach((c, i) => text(c, W / 2, H - 236 + i * 32, 20, '#e8fbff'));
+      text(ready ? 'Press Enter to start' : (loadError ? 'Could not load the models: ' + loadError : 'Loading the ocean…'), W / 2, H - 92, 28, '#ffffff', 'center', 'bold');
+      text('Models: Quaternius & MiniPoly (CC0); AroniaStudios, Poly by Google, Laney XR Labs, Cheryl Fong (CC-BY 3.0) via Poly Pizza', W / 2, H - 34, 15, 'rgba(230,250,255,0.75)');
+    },
+  },
+  play: {
+    update(dt) {
+      if (!ready) return;
+      if (pressed('KeyP') || pressed('Escape')) { releaseMouse(); scene = 'pause'; return; }
+      stepPlay(dt);
+    },
+    draw() { ctx.clearRect(0, 0, W, H); if (!ready) { text('Loading the ocean…', W / 2, H / 2, 28, '#fff'); return; } render3D(ALPHA); drawHUD(); },
+  },
+  pause: {
+    update() { if (pressed('KeyP') || pressed('Escape')) scene = 'play'; },
+    draw() {
+      scenes.play.draw(); ctx.fillStyle = 'rgba(2,20,30,0.55)'; ctx.fillRect(0, 0, W, H);
+      text('Paused', W / 2, H / 2 - 120, 56, '#ffd7e3', 'center', 'bold'); CONTROLS.forEach((c, i) => text(c, W / 2, H / 2 - 40 + i * 32, 20, '#e8fbff'));
+      text('P or click to keep swimming', W / 2, H / 2 + 120, 24, '#ffffff');
+    },
+  },
+  results: {
+    update(dt) {
+      if (pressed('Enter')) { params.delete('stage'); startGame(); return; }
+      state.t += dt; U.time.value = state.t; state.p.prev.copy(state.p.pos); state.p.stroke += dt * 4; stepCamera(dt, state.t * 0.25); stepFx(dt);
+      if (fxr() < 0.2) puff(state.p.pos, 1, state.p.size * 0.1, state.p.size * 2, 2);
+    },
+    draw() {
+      ctx.clearRect(0, 0, W, H); render3D(ALPHA);
+      const g = ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, 'rgba(2,20,30,0.6)'); g.addColorStop(0.5, 'rgba(2,20,30,0.05)'); g.addColorStop(1, 'rgba(2,20,30,0.7)'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+      text(state.gained || 'The end', W / 2, 110, 56, '#ffd7e3', 'center', 'bold');
+      const m = Math.floor(state.t / 60), s = Math.floor(state.t % 60);
+      text(`Time ${m}:${String(s).padStart(2, '0')}   ·   Hits taken ${state.hits}   ·   Size ${(state.p.size / tune.size_1).toFixed(1)}×`, W / 2, 168, 24, '#e8fbff');
+      text('Enter to play again from the egg', W / 2, H - 70, 26, '#ffffff', 'center', 'bold');
+    },
+  },
+};
+
+// ---- Loop: fixed step, frame time clamped ---------------------------------------------------
+function step() {
+  if (pressed('KeyM')) { setMuted(!muted); hit.delete('KeyM'); }
+  scenes[scene].update(STEP); hit.clear();
+}
+let last, acc = 0, ALPHA = 1; // ALPHA: how far the frame is between the last two steps
+function tick() {
+  const now = clock.now();
+  acc += Math.min(now - last, 0.25); last = now; // a stall never fast-forwards the game
+  while (acc >= STEP) { step(); acc -= STEP; }
+  ALPHA = acc / STEP; // draw between steps, so the view never judders
+  drawFrame();
+}
+function drawFrame() { scenes[scene].draw(); }
+function frame() { tick(); requestAnimationFrame(frame); }
+// A headless browser on a time budget runs timers but almost no animation frames: a timer
+// ticks when no frame has come for 100 ms on a visible page; a hidden tab stays paused.
+function timer() { if (document.visibilityState === 'visible' && clock.now() - last > 0.1) tick(); }
+
+// ---- What a check can read and drive (?manual=1 stops the loop; players never see it) ----
+window.game = {
+  get scene() { return scene; },
+  get state() { return state; },
+  press(code) { hit.add(code); },
+  hold(code, on) { on ? down.add(code) : down.delete(code); },
+  get events() { return events; }, // the loop steps; a check empties it
+  step(n = 1, draw = true, alpha = 1) {
+    for (let i = 0; i < n; i++) step();
+    if (draw) { ALPHA = alpha; drawFrame(); }
+  },
+};
+
+// ---- Boot: parse the models, build the ocean -------------------------------------------------
+const gltfLoader = new T.GLTFLoader();
+// GLTFLoader decodes textures with fetch + createImageBitmap when it can; a stepped check run holds
+// those back, so hide it while the parsers are made and textures load through plain images instead.
+const realBitmap = window.createImageBitmap; window.createImageBitmap = undefined;
+const loading = Promise.all(Object.keys(window.MODEL_DATA || {}).map(k => new Promise((res, rej) => gltfLoader.parse(b64ToBuf(MODEL_DATA[k]), '', g => { GLTF[k] = g; res(); }, rej))))
+  .then(() => {
+    buildLibrary(); buildWorld(); initFx(); buildFigures(); ready = true;
+    const s = scene; reset(); if (s === 'play') scene = 'play';
+    if (scene === 'title') { state.p.pos.set(WORLD.spawn[0], WORLD.spawn[1], WORLD.spawn[2]); snapCamera(); }
+    if (startQueued) startGame();
+    drawFrame();
+  })
+  .catch(e => { loadError = String((e && e.message) || e); console.error(e); });
+window.createImageBitmap = realBitmap; // the parsers are made; put it back
+
+reset();
+scene = params.get('scene') || 'title';
+last = clock.now();
+if (params.get('manual') === '1') drawFrame();
+else { requestAnimationFrame(frame); setInterval(timer, 50); }
+</script>
+</body>
+</html>
