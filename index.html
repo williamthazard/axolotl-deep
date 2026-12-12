@@ -5,15 +5,20 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#04202c">
 <title>Axolotl Deep</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #04202c; overflow: hidden; }
-  body { font-variant-numeric: tabular-nums; }
-  canvas { display: block; position: absolute; left: 0; top: 0; }
+  html, body { margin: 0; height: 100%; height: 100dvh; background: #04202c; overflow: hidden; overscroll-behavior: none; }
+  body { font-variant-numeric: tabular-nums; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  canvas { display: block; position: fixed; left: 0; top: 0; touch-action: none; }
+  #safe { position: fixed; visibility: hidden; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
 </style>
 </head>
 <body>
+<div id="safe"></div>
 <canvas id="game"></canvas>
 <script src="vendor/three.js"></script>
 <script src="assets/models.js"></script>
@@ -28,11 +33,12 @@
 const params = new URLSearchParams(location.search);
 const tune = new Proxy({}, { get: (_, k) => CONFIG[k].value }); // live: tune.speed is CONFIG.speed.value
 const STEP = 1 / 60;            // simulation step in seconds; motion is per second, never per frame
-const W = 1280, H = 720;        // logical size of the HUD
+let W = 1280, H = 720, HUDK = 1; // the HUD's size in its own units: the window's short side is 720; HUDK is CSS px per unit
 const FONT = '"Trebuchet MS", "Avenir Next", "Segoe UI", sans-serif';
 const TITLE = 'Axolotl Deep';
 const CONTROLS = ['Mouse: look around (click to capture it)', 'Arrows: swim forward, back, left, right    Shift: up    Ctrl or C: down',
   'Space: dash    X: tail whip (once regrown)', 'R: retry trial    P: pause    M: mute'];
+const TOUCH_CONTROLS = ['Left thumb: swim · drag anywhere else: look around', 'Right buttons: dash, tail whip (once regrown), up and down'];
 const clock = window.GAME_CLOCK || { now: () => performance.now() / 1000 }; // a check may inject one
 const CHEAP = params.get('render') === 'cheap'; // a headless shot or check: 3D draws cheap; players never see it
 let seed;
@@ -49,31 +55,35 @@ function makeRand(s) { // the same generator for world layout and effects, so th
 const fxr = makeRand(99);
 const events = []; // window.game.events: anything the game wants a run to see
 
-// ---- Screen: the 3D canvas under the HUD canvas, both 16:9 and centred -------------------
+// ---- Screen: the 3D canvas under the HUD canvas, both filling the window, portrait or landscape ----
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 const T = THREE;
 const renderer = new T.WebGLRenderer({ antialias: !CHEAP, powerPreference: 'high-performance' });
-renderer.setPixelRatio(CHEAP ? 0.5 : Math.min(devicePixelRatio || 1, 1.75));
+const COARSE = !!(window.matchMedia && matchMedia('(pointer: coarse)').matches); // a phone or tablet
+const DPR = () => Math.min(devicePixelRatio || 1, COARSE ? 1.5 : 2); // a phone's 3x screen would cost its frame rate
+renderer.setPixelRatio(CHEAP ? 0.5 : Math.min(DPR(), 1.75));
 renderer.outputColorSpace = T.SRGBColorSpace;
 renderer.toneMapping = T.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.1;
 document.body.insertBefore(renderer.domElement, canvas);
-function fit() { // fills the window at any size and pixel ratio
-  const s = Math.min(innerWidth / W, innerHeight / H);
-  const r = s * (devicePixelRatio || 1);
-  const cw = Math.round(W * s), ch = Math.round(H * s);
-  canvas.width = Math.round(W * r); canvas.height = Math.round(H * r);
-  const left = Math.floor((innerWidth - cw) / 2) + 'px', top = Math.floor((innerHeight - ch) / 2) + 'px';
-  for (const el of [canvas, renderer.domElement]) {
-    el.style.width = cw + 'px'; el.style.height = ch + 'px'; el.style.left = left; el.style.top = top;
-  }
-  renderer.setSize(cw, ch, false);
-  ctx.setTransform(r, 0, 0, r, 0, 0);
+const SAFE = { t: 0, r: 0, b: 0, l: 0 }; // the notch and home bar, in HUD units
+function fit() { // fills the window at any size, shape and pixel ratio
+  const iw = innerWidth, ih = innerHeight, dpr = DPR();
+  HUDK = Math.min(iw, ih) / 720; W = iw / HUDK; H = ih / HUDK;
+  canvas.width = Math.round(iw * dpr); canvas.height = Math.round(ih * dpr);
+  for (const el of [canvas, renderer.domElement]) { el.style.width = iw + 'px'; el.style.height = ih + 'px'; }
+  renderer.setSize(iw, ih, false);
+  ctx.setTransform(dpr * HUDK, 0, 0, dpr * HUDK, 0, 0);
+  const cs = getComputedStyle(document.getElementById('safe'));
+  SAFE.t = parseFloat(cs.paddingTop) / HUDK || 0; SAFE.r = parseFloat(cs.paddingRight) / HUDK || 0;
+  SAFE.b = parseFloat(cs.paddingBottom) / HUDK || 0; SAFE.l = parseFloat(cs.paddingLeft) / HUDK || 0;
 }
-addEventListener('resize', fit); fit();
-function text(s, x, y, size, c, align = 'center', weight = '') {
-  ctx.font = `${weight} ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+const refit = () => { fit(); setTimeout(fit, 300); };
+addEventListener('resize', refit); addEventListener('orientationchange', refit); fit();
+function text(s, x, y, size, c, align = 'center', weight = '', maxW = W - 32) {
+  ctx.font = `${weight} ${size}px ${FONT}`;
+  const w = ctx.measureText(s).width; if (w > maxW) { size = Math.floor(size * maxW / w); ctx.font = `${weight} ${size}px ${FONT}`; } ctx.textAlign = align; ctx.textBaseline = 'middle';
   ctx.shadowColor = 'rgba(0,20,30,0.75)'; ctx.shadowBlur = 8; ctx.fillStyle = c; ctx.fillText(s, x, y);
   ctx.shadowBlur = 0;
 }
@@ -83,26 +93,84 @@ const down = new Set(), hit = new Set();
 const pressed = code => hit.has(code); // true for one step after the key goes down
 const held = code => down.has(code);
 addEventListener('keydown', e => {
-  startAudio();
+  startAudio(); if (!FORCE_TOUCH) touchUI = false;
   if (!e.repeat) { down.add(e.code); hit.add(e.code); }
   if (e.code === 'Space' || e.code.startsWith('Arrow') || e.code.startsWith('Control')) e.preventDefault();
 });
 addEventListener('keyup', e => down.delete(e.code));
 addEventListener('pointerdown', () => startAudio());
-addEventListener('blur', () => down.clear());
+addEventListener('pointerup', () => startAudio()); addEventListener('touchend', () => startAudio());
+addEventListener('blur', () => releaseAll());
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); }); addEventListener('pagehide', () => releaseAll());
 let mouseDX = 0, mouseDY = 0; // look input since the last step, in pixels
 canvas.addEventListener('pointerdown', e => {
   if (e.pointerType !== 'mouse') return;
+  if (!FORCE_TOUCH) touchUI = false;
+  if (scene === 'title' || (scene === 'results' && state.rt > 1)) { hit.add('Enter'); return; }
   if (scene === 'pause') scene = 'play';
   if (scene !== 'play' || document.pointerLockElement || !canvas.requestPointerLock) return;
   try { const r = canvas.requestPointerLock(); if (r && r.catch) r.catch(() => {}); } catch (_) { /* refused: dragging still looks */ }
 });
 canvas.addEventListener('contextmenu', e => e.preventDefault());
 addEventListener('mousemove', e => { // captured, or dragging with a button held
-  if (scene === 'play' && (document.pointerLockElement || e.buttons)) { mouseDX += e.movementX || 0; mouseDY += e.movementY || 0; }
+  if (scene === 'play' && (document.pointerLockElement || e.buttons) && !TOUCH.look.size && !TOUCH.stick) { mouseDX += e.movementX || 0; mouseDY += e.movementY || 0; }
 });
 document.addEventListener('pointerlockchange', () => { if (!document.pointerLockElement && scene === 'play') scene = 'pause'; }); // Esc frees the mouse: pause, as Nullward does
 function releaseMouse() { if (document.pointerLockElement && document.exitPointerLock) document.exitPointerLock(); }
+
+// ---- Touch, as Nullward: a floating stick under the left thumb, buttons on the right, drag anywhere else to look.
+// Buttons press the same keys the keyboard does, so the game reads one kind of input.
+const FORCE_TOUCH = params.get('touch') === '1'; // ?touch=1: the touch layout on a desktop, for a check or a look
+let touchUI = COARSE || FORCE_TOUCH;
+const TOUCH = { stick: null, look: new Map(), held: new Map() }; // held: pointerId -> the key a button holds down
+const STICK_R = 70;
+function touchLayout() { // in HUD units, clear of the notch and the home bar
+  const r = W - SAFE.r, b = H - SAFE.b;
+  const L = { up: { x: r - 62, y: b - 372, r: 46, key: 'ShiftLeft', hold: true }, down: { x: r - 62, y: b - 250, r: 46, key: 'KeyC', hold: true },
+    pause: { x: r - 54, y: SAFE.t + 54, r: 36, key: 'KeyP' } };
+  if (!state || !state.ab || state.ab.dash) L.dash = { x: r - 135, y: b - 135, r: 66, key: 'Space' }; // a power shows once it is regrown
+  if (!state || !state.ab || state.ab.whip) L.whip = { x: r - 295, y: b - 112, r: 52, key: 'KeyX' };
+  return L;
+}
+const hudPt = e => ({ x: e.clientX / HUDK, y: e.clientY / HUDK });
+canvas.addEventListener('pointerdown', e => {
+  if (e.pointerType === 'mouse') return;
+  e.preventDefault(); touchUI = true; // preventDefault also stops the mouse events a browser makes up from a touch
+  if (scene === 'title' || (scene === 'results' && state.rt > 1)) { hit.add('Enter'); return; }
+  const p = hudPt(e);
+  if (scene === 'pause') { for (const b of pauseButtons()) if (Math.abs(p.x - b.x) <= b.w / 2 && Math.abs(p.y - b.y) <= b.h / 2) b.act(); return; }
+  if (scene !== 'play') return;
+  for (const b of Object.values(touchLayout())) if (Math.hypot(p.x - b.x, p.y - b.y) <= b.r + 12) {
+    hit.add(b.key); if (b.hold) { down.add(b.key); TOUCH.held.set(e.pointerId, b.key); }
+    return;
+  }
+  if (p.x < W * 0.45 && !TOUCH.stick) TOUCH.stick = { id: e.pointerId, ox: p.x, oy: p.y, x: p.x, y: p.y };
+  else TOUCH.look.set(e.pointerId, p);
+}, { passive: false });
+addEventListener('pointermove', e => {
+  if (e.pointerType === 'mouse') return;
+  const p = hudPt(e), S = TOUCH.stick;
+  if (S && e.pointerId === S.id) { // the stick's base follows a long drag
+    const dx = p.x - S.ox, dy = p.y - S.oy, d = Math.hypot(dx, dy);
+    if (d > STICK_R) { S.ox = p.x - dx / d * STICK_R; S.oy = p.y - dy / d * STICK_R; }
+    S.x = p.x; S.y = p.y; return;
+  }
+  const lk = TOUCH.look.get(e.pointerId);
+  if (lk) { if (scene === 'play') { const k = tune.touch_look_sens / tune.look_sens; mouseDX += (p.x - lk.x) * k; mouseDY += (p.y - lk.y) * k; } lk.x = p.x; lk.y = p.y; }
+}, { passive: false });
+function releaseAll() { down.clear(); TOUCH.stick = null; TOUCH.look.clear(); TOUCH.held.clear(); }
+function touchUp(e) {
+  if (TOUCH.stick && e.pointerId === TOUCH.stick.id) TOUCH.stick = null;
+  TOUCH.look.delete(e.pointerId);
+  const k = TOUCH.held.get(e.pointerId); if (k) { TOUCH.held.delete(e.pointerId); if (![...TOUCH.held.values()].includes(k)) down.delete(k); }
+}
+addEventListener('pointerup', touchUp); addEventListener('pointercancel', touchUp);
+document.addEventListener('gesturestart', e => e.preventDefault()); // iOS pinch zoom
+function touchStick() { // the stick as -1..1 right and forward, or null
+  const S = TOUCH.stick; if (!S) return null;
+  const x = (S.x - S.ox) / STICK_R, y = -(S.y - S.oy) / STICK_R;
+  return Math.hypot(x, y) > 0.2 ? { x, y } : null;
+}
 
 // ---- Audio: started on first input, mute on M --------------------------------------------
 let audio = null, muted = false, noiseBuf = null;
@@ -858,13 +926,14 @@ function cruise(P) { return tune.swim_accel * Math.pow(P.size, tune.speed_scale)
 function stepPlayer(dt, control) {
   const P = state.p, sp = Math.pow(P.size, tune.speed_scale);
   P.prev.copy(P.pos);
-  const mx = control ? (held('ArrowRight') ? 1 : 0) - (held('ArrowLeft') ? 1 : 0) : 0;
-  const my = control ? (held('ArrowUp') ? 1 : 0) - (held('ArrowDown') ? 1 : 0) : 0;
+  let mx = control ? (held('ArrowRight') ? 1 : 0) - (held('ArrowLeft') ? 1 : 0) : 0;
+  let my = control ? (held('ArrowUp') ? 1 : 0) - (held('ArrowDown') ? 1 : 0) : 0;
+  const st = control && touchStick(); if (st) { mx = st.x; my = st.y; }
   // arrows swim forward, back, left and right of where the camera looks; the body turns to that way
   let turnIn = 0, fwdIn = 0;
   if (mx || my) {
     const want = state.cam.yaw + Math.atan2(-mx, my), d = angDiff(P.yaw, want);
-    turnIn = clamp(d * 2.5, -1, 1); fwdIn = clamp(Math.cos(d) * 1.4, 0.15, 1);
+    turnIn = clamp(d * 2.5, -1, 1); fwdIn = clamp(Math.cos(d) * 1.4, 0.15, 1) * Math.min(1, Math.hypot(mx, my));
   }
   const upIn = control ? ((held('ShiftLeft') || held('ShiftRight')) ? 1 : 0) - ((held('ControlLeft') || held('ControlRight') || held('KeyC')) ? 1 : 0) : 0;
   P.turnVel += (turnIn * tune.turn_rate - P.turnVel) * Math.min(1, tune.turn_smooth * dt);
@@ -966,7 +1035,7 @@ function stepCamera(dt, orbit) {
     }
   }
   const sp = P.vel.length() / Math.max(1e-3, cruise(P));
-  const want = tune.cam_dist * P.size * (1 + 0.12 * clamp(sp, 0, 2)) * (state.mode === 'boss' ? 1.35 : 1);
+  const want = tune.cam_dist * P.size * (1 + 0.12 * clamp(sp, 0, 2)) * (state.mode === 'boss' ? 1.35 : 1) * (W < H ? 0.85 : 1);
   const target = P.pos.clone().add(V3(0, P.size * 0.45, 0));
   C.look.lerp(target, 1 - Math.exp(-tune.cam_lag * 3 * dt));
   if (C.look.distanceTo(target) > P.size * 4) C.look.copy(target);
@@ -1317,7 +1386,8 @@ function render3D(alpha) {
   const cp = C.prev.clone().lerp(C.pos, alpha), cl = C.prevLook.clone().lerp(C.look, alpha);
   if (state.shake > 0) { const s = state.shake * 0.35 * P.size; cp.x += Math.sin(state.t * 53) * s; cp.y += Math.sin(state.t * 61 + 1) * s; }
   camera.position.copy(cp); camera.lookAt(cl);
-  camera.fov = tune.fov + state.fovKick * 9; camera.near = 0.04 * P.size; camera.updateProjectionMatrix();
+  const asp = W / H; camera.aspect = asp;
+  camera.fov = (tune.fov + state.fovKick * 9) * (asp < 1 ? Math.min(1.3, 2 - asp) : 1); camera.near = 0.04 * P.size; camera.updateProjectionMatrix();
   // light falls away with depth; the glow ability carries its own
   const depth = smooth(-12, -105, cp.y);
   const deepCol = SHALLOW.clone().lerp(DEEP, depth);
@@ -1341,6 +1411,7 @@ function heart(x, y, s, fill) {
   ctx.bezierCurveTo(x, y + s * 0.75, x + s * 0.5, y + s * 0.6, x + s * 0.5, y + s * 0.3); ctx.bezierCurveTo(x + s * 0.5, y, x, y, x, y + s * 0.3);
   ctx.fillStyle = fill ? '#ff6f97' : 'rgba(30,40,50,0.55)'; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = '#ffe3ec'; ctx.stroke();
 }
+const say = s => touchUI ? s.replace(/press Space/gi, m => (m[0] === 'P' ? 'Tap' : 'tap') + ' the dash button').replace(/press X/gi, m => (m[0] === 'P' ? 'Tap' : 'tap') + ' the tail button') : s;
 function panel(x, y, w, h) { ctx.fillStyle = 'rgba(3,28,40,0.5)'; ctx.beginPath(); ctx.roundRect(x, y, w, h, 12); ctx.fill(); }
 function abilityIcon(x, y, kind, on, cd, key) {
   ctx.save(); ctx.translate(x, y);
@@ -1353,7 +1424,7 @@ function abilityIcon(x, y, kind, on, cd, key) {
   if (kind === 'shock') { ctx.beginPath(); ctx.moveTo(3, -15); ctx.lineTo(-6, 2); ctx.lineTo(2, 2); ctx.lineTo(-3, 15); ctx.lineTo(8, -3); ctx.lineTo(0, -3); ctx.closePath(); ctx.fill(); }
   if (on && cd > 0) { ctx.fillStyle = 'rgba(0,10,20,0.6)'; ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, 27, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * cd); ctx.fill(); }
   ctx.restore();
-  text(on ? key : 'locked', x, y + 42, 15, on ? '#ffffff' : 'rgba(255,255,255,0.55)');
+  if (key) text(on ? key : 'locked', x, y + 42, 15, on ? '#ffffff' : 'rgba(255,255,255,0.55)');
 }
 function marker(p, label) {
   const v = p.clone().project(camera); let x = (v.x + 1) / 2 * W, y = (1 - v.y) / 2 * H;
@@ -1373,25 +1444,27 @@ function drawHUD() {
   const P = state.p;
   if (state.hurt > 0) { const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, H * 0.85); g.addColorStop(0, 'rgba(255,0,40,0)'); g.addColorStop(1, `rgba(255,30,60,${state.hurt * 0.45})`); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); }
   // who you are
-  panel(16, 14, 250, 84);
+  ctx.save(); ctx.translate(SAFE.l, SAFE.t); panel(16, 14, 250, 84);
   const maxH = state.mode === 'boss' ? tune.boss_hearts : state.trial && state.trial.index === 3 ? tune.t4_hearts : tune.hearts;
   if (state.mode === 'trial' || state.mode === 'boss') for (let i = 0; i < maxH; i++) heart(42 + i * 32, 26, 24, i < P.hearts);
   else text('Exploring', 30, 40, 18, '#cdeff8', 'left');
   text(STAGE_NAMES[Math.min(state.stage, 5)], 30, 74, 20, '#ffd7e3', 'left', 'bold');
-  text(`${(P.size / tune.size_1).toFixed(1)}× size`, 252, 74, 16, '#cdeff8', 'right');
+  text(`${(P.size / tune.size_1).toFixed(1)}× size`, 252, 74, 16, '#cdeff8', 'right'); ctx.restore();
   // what to do
   let obj = '', tgt = null, lbl = '';
   if (state.mode === 'go') { obj = `Swim to ${GATES[state.stage].name}`; tgt = GATES[state.stage].pos; lbl = 'gate'; }
   else if (state.trial) { obj = state.trial.count(); tgt = state.trial.target(); lbl = state.mode === 'boss' ? '' : 'here'; }
-  if (obj) { panel(W / 2 - 260, 14, 520, 44); text(obj, W / 2, 36, 21, '#ffffff', 'center', 'bold'); }
-  if (state.timer != null) { panel(W - 156, 14, 140, 52); text(`${Math.ceil(state.timer)}s`, W - 86, 40, 30, state.timer < 8 ? '#ff8fa8' : '#ffffff', 'center', 'bold'); }
+  const narrow = W < 1000, ow = Math.min(520, W - 32), oy = (narrow ? 108 : 14) + SAFE.t, ox = W / 2 - ow / 2;
+  if (obj) { panel(ox, oy, ow, 44); text(obj, W / 2, oy + 22, 21, '#ffffff', 'center', 'bold', ow - 24); }
+  const tx = W - SAFE.r - 156 - (touchUI ? 84 : 0);
+  if (state.timer != null) { panel(tx, 14 + SAFE.t, 140, 52); text(`${Math.ceil(state.timer)}s`, tx + 70, 40 + SAFE.t, 30, state.timer < 8 ? '#ff8fa8' : '#ffffff', 'center', 'bold'); }
   if (state.mode === 'boss' && state.trial) {
-    const B = state.trial.boss; panel(W / 2 - 260, 64, 520, 34); text('GOBLIN SHARK', W / 2 - 245, 81, 15, '#ffd0d0', 'left', 'bold');
-    ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(W / 2 - 120, 73, 365, 16); ctx.fillStyle = '#ff5872'; ctx.fillRect(W / 2 - 120, 73, 365 * Math.max(0, B.hp) / tune.boss_hp, 16);
+    const B = state.trial.boss, by = oy + 50, bw = ow - 155; panel(ox, by, ow, 34); text('GOBLIN SHARK', ox + 15, by + 17, 15, '#ffd0d0', 'left', 'bold');
+    ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(ox + 140, by + 9, bw, 16); ctx.fillStyle = '#ff5872'; ctx.fillRect(ox + 140, by + 9, bw * Math.max(0, B.hp) / tune.boss_hp, 16);
   }
   if (tgt && state.mode !== 'grow' && state.fail <= 0) marker(tgt, lbl);
   // abilities
-  if (state.mode !== 'grow') {
+  if (state.mode !== 'grow' && !touchUI) {
     panel(W / 2 - 170, H - 92, 340, 84);
     abilityIcon(W / 2 - 112, H - 62, 'dash', state.ab.dash, P.dashCd / tune.dash_cooldown, 'Space');
     abilityIcon(W / 2 - 37, H - 62, 'glow', state.ab.glow, 0, 'Glow');
@@ -1400,12 +1473,30 @@ function drawHUD() {
   }
   if (state.banner) {
     const a = clamp(state.banner.t * 2, 0, 1); ctx.globalAlpha = a;
-    panel(W / 2 - 330, H * 0.2 - 10, 660, 86);
-    text(state.banner.title, W / 2, H * 0.2 + 16, 34, '#ffe3ec', 'center', 'bold'); text(state.banner.sub, W / 2, H * 0.2 + 54, 18, '#d8f6ff');
+    const bw = Math.min(660, W - 32), by = narrow ? oy + (state.mode === 'boss' ? 104 : 66) : H * 0.2; panel(W / 2 - bw / 2, by - 10, bw, 86);
+    text(say(state.banner.title), W / 2, by + 16, 34, '#ffe3ec', 'center', 'bold', bw - 24); text(say(state.banner.sub), W / 2, by + 54, 18, '#d8f6ff', 'center', '', bw - 24);
     ctx.globalAlpha = 1;
   }
   if (state.mode === 'grow') { const k = state.grow.t / tune.grow_time; text('Growing…', W / 2, H * 0.8, 30, `rgba(255,227,236,${Math.sin(k * Math.PI)})`, 'center', 'bold'); }
   if (state.fail > 0) { ctx.fillStyle = 'rgba(40,0,15,0.45)'; ctx.fillRect(0, 0, W, H); text('Trial failed', W / 2, H / 2 - 22, 48, '#ffd0dc', 'center', 'bold'); text(`${state.failWhy}. Back to the start of the trial…`, W / 2, H / 2 + 28, 20, '#ffffff'); }
+  if (touchUI) drawTouch();
+}
+function ring(x, y, r, fill, stroke, lw = 3) { ctx.beginPath(); ctx.arc(x, y, r, 0, 7); if (fill) { ctx.fillStyle = fill; ctx.fill(); } if (stroke) { ctx.lineWidth = lw; ctx.strokeStyle = stroke; ctx.stroke(); } }
+function drawTouch() {
+  const L = touchLayout(), P = state.p, pressedBy = k => [...TOUCH.held.values()].includes(k);
+  const big = (b, kind, on, cd) => { ctx.save(); ctx.translate(b.x, b.y); ctx.scale(b.r / 27, b.r / 27); abilityIcon(0, 0, kind, on, cd, ''); ctx.restore(); };
+  if (L.dash) big(L.dash, 'dash', true, P.dashCd / tune.dash_cooldown);
+  if (L.whip) big(L.whip, state.ab.shock ? 'shock' : 'whip', true, P.whipCd / tune.whip_cooldown);
+  for (const [b, upward] of [[L.up, true], [L.down, false]]) {
+    ring(b.x, b.y, b.r, pressedBy(b.key) ? 'rgba(255,180,205,0.35)' : 'rgba(3,28,40,0.45)', 'rgba(255,255,255,0.6)');
+    const s = upward ? -1 : 1; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(b.x - 13, b.y - 6 * s); ctx.lineTo(b.x, b.y + 7 * s); ctx.lineTo(b.x + 13, b.y - 6 * s); ctx.stroke();
+  }
+  ring(L.pause.x, L.pause.y, L.pause.r, 'rgba(3,28,40,0.45)', 'rgba(255,255,255,0.6)', 2);
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(L.pause.x - 9, L.pause.y - 11, 6, 22); ctx.fillRect(L.pause.x + 3, L.pause.y - 11, 6, 22);
+  const S = TOUCH.stick;
+  if (S) { ring(S.ox, S.oy, STICK_R, 'rgba(3,28,40,0.45)', 'rgba(255,255,255,0.7)', 3); ring(S.x, S.y, 32, 'rgba(255,180,205,0.6)', '#ffffff', 3); }
+  else if (state.mode === 'go' && state.stage === 0 && state.t < 12) { const x = SAFE.l + 160, y = H - SAFE.b - 170; ring(x, y, STICK_R, 'rgba(3,28,40,0.35)', 'rgba(255,255,255,0.7)', 3); text('swim', x, y, 22, '#ffffff', 'center', 'bold'); }
 }
 
 // ---- Figures: every creature side by side, with its name (?scene=figures) ---------------------
@@ -1429,6 +1520,12 @@ function buildFigures() {
 }
 
 // ---- Scenes ---------------------------------------------------------------------------------------
+function pauseButtons() { // touch only: the keyboard has P, R and M
+  const w = Math.min(420, W - 64), h = 76, x = W / 2, y = H / 2 + 20, bs = [{ label: 'Keep swimming', act: () => hit.add('KeyP') }];
+  if (state && (state.mode === 'trial' || state.mode === 'boss')) bs.push({ label: 'Retry this trial', act: () => { scene = 'play'; hit.add('KeyR'); } });
+  bs.push({ label: muted ? 'Sound: off' : 'Sound: on', act: () => setMuted(!muted) });
+  return bs.map((b, i) => ({ ...b, x, y: y + i * (h + 18), w, h }));
+}
 function startGame() { reset(); scene = 'play'; events.push('start'); }
 const scenes = {
   figures: {
@@ -1436,7 +1533,7 @@ const scenes = {
     draw() {
       ctx.clearRect(0, 0, W, H);
       if (!ready) { text(loadError ? 'Could not load the models: ' + loadError : 'Loading the ocean…', W / 2, H / 2, 24, '#fff'); return; }
-      renderer.render(figScene, figCam);
+      figCam.aspect = W / H; figCam.updateProjectionMatrix(); renderer.render(figScene, figCam);
       FIG_LIST.forEach(([, name], i) => { const p = figures[i].o.position.clone().add(V3(0, -1.7, 0)).project(figCam); text(name, (p.x + 1) / 2 * W, (1 - p.y) / 2 * H, 17, '#ffffff', 'center', 'bold'); });
     },
   },
@@ -1452,11 +1549,14 @@ const scenes = {
       ctx.clearRect(0, 0, W, H);
       if (ready) render3D(ALPHA); else { ctx.fillStyle = '#0b4a60'; ctx.fillRect(0, 0, W, H); }
       const g = ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, 'rgba(2,20,30,0.55)'); g.addColorStop(0.45, 'rgba(2,20,30,0.05)'); g.addColorStop(1, 'rgba(2,20,30,0.7)'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-      text(TITLE, W / 2, 112, 84, '#ffd7e3', 'center', 'bold');
-      text('Grow from a tiny hatchling into the Great Axolotl', W / 2, 172, 22, '#d8f6ff');
-      CONTROLS.forEach((c, i) => text(c, W / 2, H - 236 + i * 32, 20, '#e8fbff'));
-      text(ready ? 'Press Enter to start' : (loadError ? 'Could not load the models: ' + loadError : 'Loading the ocean…'), W / 2, H - 92, 28, '#ffffff', 'center', 'bold');
-      text('Models: Quaternius & MiniPoly (CC0); AroniaStudios, Poly by Google, Laney XR Labs, Cheryl Fong (CC-BY 3.0) via Poly Pizza', W / 2, H - 34, 15, 'rgba(230,250,255,0.75)');
+      const top = SAFE.t + Math.max(0, (H - 720) * 0.12), bot = H - SAFE.b, lines = touchUI ? TOUCH_CONTROLS : CONTROLS;
+      text(TITLE, W / 2, top + 112, 84, '#ffd7e3', 'center', 'bold');
+      text('Grow from a tiny hatchling into the Great Axolotl', W / 2, top + 172, 22, '#d8f6ff');
+      const ls = touchUI ? 25 : 20, lh = ls + 12; lines.forEach((c, i) => text(c, W / 2, bot - 108 - lines.length * lh + i * lh, ls, '#e8fbff'));
+      text(ready ? (touchUI ? 'Tap to start' : 'Press Enter to start') : (loadError ? 'Could not load the models: ' + loadError : 'Loading the ocean…'), W / 2, bot - 92, 28, '#ffffff', 'center', 'bold');
+      const credit = ['Models: Quaternius & MiniPoly (CC0); ', 'AroniaStudios, Poly by Google, Laney XR Labs, Cheryl Fong (CC-BY 3.0) via Poly Pizza'];
+      if (W < 1000) credit.forEach((c, i) => text(c.trim(), W / 2, bot - 46 + i * 20, 14, 'rgba(230,250,255,0.75)'));
+      else text(credit.join(''), W / 2, bot - 34, 15, 'rgba(230,250,255,0.75)');
     },
   },
   play: {
@@ -1471,23 +1571,26 @@ const scenes = {
     update() { if (pressed('KeyP') || pressed('Escape')) scene = 'play'; },
     draw() {
       scenes.play.draw(); ctx.fillStyle = 'rgba(2,20,30,0.55)'; ctx.fillRect(0, 0, W, H);
-      text('Paused', W / 2, H / 2 - 120, 56, '#ffd7e3', 'center', 'bold'); CONTROLS.forEach((c, i) => text(c, W / 2, H / 2 - 40 + i * 32, 20, '#e8fbff'));
-      text('P or click to keep swimming', W / 2, H / 2 + 120, 24, '#ffffff');
+      const lines = touchUI ? TOUCH_CONTROLS : CONTROLS, ly = touchUI ? -190 : 0;
+      text('Paused', W / 2, H / 2 - 120 + ly, 56, '#ffd7e3', 'center', 'bold'); lines.forEach((c, i) => text(c, W / 2, H / 2 - 40 + ly + i * 32, touchUI ? 24 : 20, '#e8fbff'));
+      if (!touchUI) text('P or click to keep swimming', W / 2, H / 2 + 120, 24, '#ffffff');
+      else for (const b of pauseButtons()) { panel(b.x - b.w / 2, b.y - b.h / 2, b.w, b.h); ctx.strokeStyle = 'rgba(255,255,255,0.6)'; ctx.lineWidth = 2; ctx.stroke(); text(b.label, b.x, b.y, 26, '#ffffff', 'center', 'bold'); }
     },
   },
   results: {
     update(dt) {
-      if (pressed('Enter')) { params.delete('stage'); startGame(); return; }
+      state.rt = (state.rt || 0) + dt;
+      if (pressed('Enter') && state.rt > 1) { params.delete('stage'); startGame(); return; }
       state.t += dt; U.time.value = state.t; state.p.prev.copy(state.p.pos); state.p.stroke += dt * 4; stepCamera(dt, state.t * 0.25); stepFx(dt);
       if (fxr() < 0.2) puff(state.p.pos, 1, state.p.size * 0.1, state.p.size * 2, 2);
     },
     draw() {
       ctx.clearRect(0, 0, W, H); render3D(ALPHA);
       const g = ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, 'rgba(2,20,30,0.6)'); g.addColorStop(0.5, 'rgba(2,20,30,0.05)'); g.addColorStop(1, 'rgba(2,20,30,0.7)'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-      text(state.gained || 'The end', W / 2, 110, 56, '#ffd7e3', 'center', 'bold');
+      text(state.gained || 'The end', W / 2, SAFE.t + 110, 56, '#ffd7e3', 'center', 'bold');
       const m = Math.floor(state.t / 60), s = Math.floor(state.t % 60);
-      text(`Time ${m}:${String(s).padStart(2, '0')}   ·   Hits taken ${state.hits}   ·   Size ${(state.p.size / tune.size_1).toFixed(1)}×`, W / 2, 168, 24, '#e8fbff');
-      text('Enter to play again from the egg', W / 2, H - 70, 26, '#ffffff', 'center', 'bold');
+      text(`Time ${m}:${String(s).padStart(2, '0')}   ·   Hits taken ${state.hits}   ·   Size ${(state.p.size / tune.size_1).toFixed(1)}×`, W / 2, SAFE.t + 168, 24, '#e8fbff');
+      text(touchUI ? 'Tap to play again from the egg' : 'Enter to play again from the egg', W / 2, H - SAFE.b - 70, 26, '#ffffff', 'center', 'bold');
     },
   },
 };

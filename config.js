@@ -48,6 +48,7 @@ window.CONFIG = {
   cam_pitch: { value: 0.27, min: 0, max: 1, step: 0.01 },      // rad the camera looks down when it settles
   cam_lag: { value: 4.5, min: 1, max: 15, step: 0.5 },         // follow stiffness, 1/s
   look_sens: { value: 0.0024, min: 0.0005, max: 0.008, step: 0.0001 }, // rad per mouse pixel (Nullward's value)
+  touch_look_sens: { value: 0.0065, min: 0.001, max: 0.02, step: 0.0005 }, // rad per HUD unit dragged on a touch screen (Nullward's value)
   cam_follow_delay: { value: 1.0, min: 0, max: 5, step: 0.1 },  // s the mouse rests before the camera swings back behind
   cam_follow_rate: { value: 1.6, min: 0, max: 6, step: 0.1 },   // how fast it swings behind
   fov: { value: 62, min: 40, max: 90, step: 1 },               // degrees

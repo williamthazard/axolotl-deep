@@ -12,6 +12,14 @@ You are a tiny axolotl. Swim through four ever-harder ocean trials, grow bigger 
 - **Space:** dash · **X:** tail whip (once regrown)
 - **R:** retry the trial · **P:** pause · **M:** mute
 
+On a phone or tablet, in portrait or landscape:
+
+- **Tap** to start, and to play again at the end
+- **Left thumb:** a stick appears wherever you touch; push it to swim
+- **Drag anywhere else:** look around
+- **Buttons on the right:** dash and tail whip (once regrown), swim up, swim down
+- **Pause button** (top right): keep swimming, retry the trial, or turn the sound off
+
 ## Credits
 
 3D models, all via [Poly Pizza](https://poly.pizza):
